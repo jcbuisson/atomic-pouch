@@ -111,3 +111,56 @@ export const schema = defineSchema({
 
 - `onDelete: 'restrict'` blocks deletion of the referenced record while another record points to it
 - `onDelete: 'cascade'` deletes the records that point to the referenced record when it is deleted
+
+# Access API
+
+db.transaction(async tx => …) with five methods on tx.table(name):
+
+| Method                          | Behavior |
+|---                              |---|
+| get(id)                         | Returns the row by primary key, or null if it’s absent from the transaction’s view. |
+| find({ where, orderBy, limit }) | Returns matching rows. Start with equality filters such as { stable_id: 'stable-17' }. |
+| insert(row)                     | Inserts and returns the row. The caller supplies the _id. An existing key is an error. |
+| update(id, changes)             | Patches and returns an existing row. Omitted fields retain their values. A missing row or a change to _id is an error. |
+| delete(id)                      | Deletes an existing row, subject to the schema’s onDelete rules. A missing row is an error. |
+
+For example, record a stable visit and an examination for each of its horses in one transaction:
+```
+const { commitId, value } = await db.transaction(async tx => {
+  const horses = await tx.table('horses').find({
+    where: { stable_id: stableId },
+  })
+
+  const visit = await tx.table('examinations').insert({
+    _id: examinationId,
+    stable_id: stableId,
+    date: examinationDate,
+  })
+
+  for (const horse of horses) {
+    await tx.table('horseExamination').insert({
+      _id: crypto.randomUUID(),
+      horse_id: horse._id,
+      examination_id: visit._id,
+    })
+  }
+
+  return visit
+})
+```
+An insert is immediately visible to later reads in the callback. If the callback throws or commit validation fails, the whole transaction rolls back.
+Validate foreign keys, uniqueness, and delete rules against the transaction’s final state .
+
+## Local commit and server acceptance
+
+Local commit and server acceptance are two distinct states.
+A locally committed transaction is immediately visible on that device and stays pending until the server records a decision.
+If the server rejects it, Atomic Pouch should remove its effects from the client’s active view as a unit and retain the original changes and rejection reason for recovery.
+
+A trusted server-side component needs to decide whether a whole transaction is accepted, through a commit endpoint.
+
+1. The client commits locally and submits the transaction with a stable commit ID.
+2. The backend checks permissions and constraints against the current accepted state. It coordinates competing commits so two proposals cannot both claim the same unique key.
+3. For an accepted transaction, the backend stages the row versions in CouchDB and then publishes a commit record. Atomic Pouch exposes the versions together once it has the commit record and all versions that belong in that replica. For a rejected transaction, the backend records the reason under the same commit ID.
+
+That makes sync bidirectional at the application level. Clients send proposals upstream, and the backend sends accepted changes and commit decisions downstream. The backend is the sole publisher of authoritative commits.
