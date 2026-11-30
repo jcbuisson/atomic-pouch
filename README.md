@@ -34,6 +34,68 @@ Distinguer périmètre de réplication et périmètre d'autorisation
 
 
 # Schema definition
+
+The same JavaScript schema module is imported by the browser and the backend.
+To open the databases with the stable-management schema below:
+
+```js
+// Browser
+import { openClient } from 'atomic-pouch/client'
+import { schema } from './schema.js'
+
+const client = await openClient({ name: 'stables', schema, schemaVersion: 1 })
+```
+
+```js
+// Node.js backend
+import { openServer } from 'atomic-pouch/server'
+import { schema } from './schema.js'
+
+const server = await openServer({
+  url: process.env.COUCHDB_DATABASE_URL,
+  auth: {
+    username: process.env.COUCHDB_USER,
+    password: process.env.COUCHDB_PASSWORD,
+  },
+  schema,
+  schemaVersion: 1,
+})
+```
+
+`COUCHDB_DATABASE_URL` includes the database name, for example
+`http://localhost:5984/stables`. The server can create the database if the
+credentials allow it. Both openers return `{ database, schema, schemaVersion }`.
+Call `database.close()` to release the handle.
+
+The client records the version in `_local/atomic-pouch-schema`, and the server
+records it in `atomic-pouch:schema`. The openers initialize a missing marker and
+reject version mismatches. This initial implementation covers schema
+registration and database opening. The access and sync APIs below describe
+the proposed next layers.
+
+## Runnable demo
+
+Install dependencies and start the frontend with Node.js 20.19+ or 22.12+.
+
+```sh
+npm install
+npx vite
+```
+
+Open the URL Vite prints. The page opens a local PouchDB database and
+shows the shared schema for stables and horses.
+
+To enable the CouchDB status check, start the Express API in a second terminal.
+
+```sh
+COUCHDB_DATABASE_URL=http://127.0.0.1:5984/atomic-pouch-demo \
+COUCHDB_USER=admin COUCHDB_PASSWORD=your-password npm run demo
+```
+
+Express exposes `GET /api/status` on port 3000. Vite proxies requests to
+that endpoint. Put `PORT` in the root `.env` file to set the API port
+used by Express and the proxy. The CouchDB settings can also go in that file.
+
 Example:
 ```
 import { defineSchema } from 'atomic-pouch'
