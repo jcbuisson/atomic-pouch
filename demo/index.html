@@ -38,6 +38,8 @@
          <section>
             <h2>Backend CouchDB</h2>
             <p id="remote-status" role="status">Checking backend connection…</p>
+            <p id="sync-status" role="status"></p>
+            <p id="sync-rejection" role="status"></p>
          </section>
       </div>
       <section class="transactions">
@@ -80,9 +82,12 @@
    <script type="module">
       import { openClient } from 'atomic-pouch/client'
       import { schema, schemaVersion } from './schema.js'
+      import { startSync } from './sync.js'
 
       const local = document.querySelector('#local-status')
       const remote = document.querySelector('#remote-status')
+      const syncStatus = document.querySelector('#sync-status')
+      const syncRejection = document.querySelector('#sync-rejection')
       const form = document.querySelector('#transaction-form')
       const controls = form.querySelector('fieldset')
       const tableInput = form.elements.namedItem('table')
@@ -93,6 +98,7 @@
       const status = document.querySelector('#transaction-status')
       const result = document.querySelector('#transaction-value')
       let client
+      let sync
 
       document.querySelector('#schema').textContent = JSON.stringify(schema, null, 2)
 
@@ -128,6 +134,7 @@
                : transaction.value === null ? 'Row not found.' : 'Row found.'
             result.textContent = JSON.stringify(transaction, null, 2)
             result.hidden = false
+            if (method === 'insert') void sync()
          } catch (error) {
             status.textContent = `Transaction failed. ${error.message}`
          } finally {
@@ -141,6 +148,15 @@
             client = await openClient({ name: 'atomic-pouch-demo', schema, schemaVersion })
             const info = await client.database.info()
             local.textContent = `Open · ${info.db_name} · schema v${client.schemaVersion}`
+            syncStatus.textContent = 'Connecting sync…'
+            sync = startSync(client.database, {
+               onStatus(message) {
+                  if (syncStatus.textContent !== message) syncStatus.textContent = message
+               },
+               onRejection(commitId, reason) {
+                  syncRejection.textContent = `${commitId} rejected. ${reason}`
+               },
+            })
             controls.disabled = false
          } catch (error) {
             local.textContent = `Unavailable · ${error.message}`
@@ -155,7 +171,8 @@
             }
             const status = await response.json()
             if (!response.ok) throw new Error(status.error)
-            remote.textContent = `Open · ${status.name} · schema v${status.schemaVersion}`
+            const location = status.origin ? `${status.origin}/${status.name}` : status.name
+            remote.textContent = `Open · ${location} · schema v${status.schemaVersion}`
          } catch (error) {
             remote.textContent = `Unavailable · ${error.message}`
          }

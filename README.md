@@ -68,7 +68,7 @@ Call `database.close()` to release the handle.
 The client records the version in `_local/atomic-pouch-schema`, and the server
 records it in `atomic-pouch:schema`. The openers initialize a missing marker and
 reject version mismatches. Both handles support `transaction` with `get` and
-`insert`. The remaining access methods and the sync protocol are planned.
+`insert`. The remaining access methods and reusable sync API are planned.
 
 Examples of schema definitions:
 ```
@@ -259,6 +259,8 @@ npm install
 npx vite
 ```
 
+You can run `npx vite` from the project root or from `demo/`.
+
 Open the URL Vite prints. In **Browser transactions**, select **Stables**,
 enter a row ID and name, then click **Insert**. Click **Get** with the same
 ID to retrieve the saved row. To insert a horse, select **Horses** and
@@ -266,14 +268,22 @@ provide an existing stable ID along with the horse's row ID and name.
 The demo displays the transaction result or any error. Rows are saved in
 the browser's local PouchDB database.
 
-To enable the CouchDB status check, start the Express API in a second terminal.
+To enable replication, start the Express API in a second terminal.
 
 ```sh
 COUCHDB_DATABASE_URL=http://127.0.0.1:5984/atomic-pouch-demo \
 COUCHDB_USER=admin COUCHDB_PASSWORD=your-password npm run demo
 ```
 
-Express exposes `GET /api/status` on port 3000. Vite proxies requests to
-that endpoint. Put `PORT` in the root `.env` file to set the API port
-used by Express and the proxy. The CouchDB settings can also go in that file.
+Vite proxies `/api` to Express on port 3000. Put `PORT` in the root `.env`
+file to set the API port used by Express and the proxy. The CouchDB settings
+can also go in that file.
+
+The browser submits local commits to Express and checks for accepted CouchDB
+commits every three seconds. Inserts made while Express is unavailable stay
+in PouchDB and are retried automatically. Express validates each proposal in
+a server transaction. Accepted inserts become visible to other browsers
+connected to the same backend. Rejected inserts are removed from the local
+view, with the original proposal and rejection reason retained in PouchDB.
+The demo shares both tables across browsers and is intended for local use.
 

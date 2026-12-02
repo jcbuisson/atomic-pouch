@@ -3,8 +3,10 @@ const sequencePattern = /^commit:tx-(\d{16})$/
 const reservedFields = new Set(['tableName', 'entityId', 'transactionId'])
 
 export function createTransaction(database, schema) {
-   return async function transaction(callback) {
+   return async function transaction(callback, { proposalId } = {}) {
       let snapshot = await readSnapshot(database)
+      const previous = proposalId && snapshot.commits.find(commit => commit.proposalId === proposalId)
+      if (previous) return { commitId: previous._id, value: undefined }
       const pending = new Map()
       let active = true
       const tx = {
@@ -46,6 +48,8 @@ export function createTransaction(database, schema) {
       // A losing writer validates against the winner before trying the next ID.
       snapshot = await readSnapshot(database)
       for (;;) {
+         const accepted = proposalId && snapshot.commits.find(commit => commit.proposalId === proposalId)
+         if (accepted) return { commitId: accepted._id, value }
          if (snapshot.incomplete) throw new Error('Cannot commit while published row versions are missing')
          validateInsertions(schema, snapshot.rows, pending)
          const sequence = snapshot.sequence + 1
@@ -62,7 +66,9 @@ export function createTransaction(database, schema) {
          }
 
          try {
-            await database.put({ _id: commitId, documents })
+            const marker = { _id: commitId, documents }
+            if (proposalId) marker.proposalId = proposalId
+            await database.put(marker)
             return { commitId, value }
          } catch (error) {
             if (error.status !== 409) throw error
@@ -79,10 +85,12 @@ function rowKey(name, id) {
 }
 
 function duplicate(name, id) {
-   return new Error(`Row already exists: ${name}/${id}`)
+   return new ConstraintError(`Row already exists: ${name}/${id}`)
 }
 
-async function readSnapshot(database) {
+export class ConstraintError extends Error {}
+
+export async function readSnapshot(database) {
    const { rows: markers } = await database.allDocs({
       startkey: commitPrefix,
       endkey: commitPrefix + '\ufff0',
@@ -93,15 +101,17 @@ async function readSnapshot(database) {
    let incomplete = false
    const versionIds = new Set()
    const commits = []
+   const complete = []
    for (const { doc } of markers) {
       const match = sequencePattern.exec(doc._id)
       if (match) sequence = Math.max(sequence, Number(match[1]))
+      if (doc.decision) continue
       if (!Array.isArray(doc.documents) || !doc.documents.length ||
           !doc.documents.every(id => typeof id === 'string')) continue
       commits.push(doc)
       for (const id of doc.documents) versionIds.add(id)
    }
-   if (!versionIds.size) return { rows, sequence, incomplete }
+   if (!versionIds.size) return { rows, sequence, incomplete, commits: complete }
    const { rows: versions } = await database.allDocs({ keys: [...versionIds], include_docs: true })
    const byId = new Map(versions.filter(entry => entry.doc && !entry.doc._deleted)
       .map(entry => [entry.id, entry.doc]))
@@ -115,12 +125,14 @@ async function readSnapshot(database) {
       const transactionId = commit._id.slice(commitPrefix.length)
       if (documents.some(doc => doc.transactionId !== transactionId ||
           typeof doc.tableName !== 'string' || typeof doc.entityId !== 'string' || !doc.entityId)) continue
-      for (const doc of documents) {
+      const entries = documents.map(doc => {
          const { _id, _rev, tableName: name, entityId, transactionId, ...fields } = doc
-         rows.set(rowKey(name, entityId), { name, row: { _id: entityId, ...fields } })
-      }
+         return { name, row: { _id: entityId, ...fields } }
+      })
+      complete.push({ ...commit, entries })
+      for (const { name, row } of entries) rows.set(rowKey(name, row._id), { name, row })
    }
-   return { rows, sequence, incomplete }
+   return { rows, sequence, incomplete, commits: complete }
 }
 
 function normalizeRow(name, table, input) {
@@ -140,7 +152,7 @@ function normalizeRow(name, table, input) {
    for (const [field, definition] of Object.entries(table.fields ?? {})) {
       const value = Object.hasOwn(row, field) ? row[field] : undefined
       if (value == null) {
-         if (definition.required) throw new Error(`Missing required field: ${name}.${field}`)
+         if (definition.required) throw new ConstraintError(`Missing required field: ${name}.${field}`)
          continue
       }
       const { type } = definition
@@ -168,7 +180,7 @@ function validateInsertions(schema, committed, pending) {
          const target = definition.linkTo?.table
          if (target && Object.hasOwn(row, field) && row[field] != null &&
              !finalRows.has(rowKey(target, row[field]))) {
-            throw new Error(`Missing referenced row for ${name}.${field}: ${row[field]}`)
+            throw new ConstraintError(`Missing referenced row for ${name}.${field}: ${row[field]}`)
          }
       }
       if (checkedTables.has(name)) continue
@@ -184,7 +196,7 @@ function validateInsertions(schema, committed, pending) {
             const values = fields.map(field => Object.hasOwn(entry.row, field) ? entry.row[field] : undefined)
             if (values.some(value => value == null)) continue
             const key = JSON.stringify(values)
-            if (seen.has(key)) throw new Error(`Unique constraint failed: ${name}(${fields.join(', ')})`)
+            if (seen.has(key)) throw new ConstraintError(`Unique constraint failed: ${name}(${fields.join(', ')})`)
             seen.add(key)
          }
       }

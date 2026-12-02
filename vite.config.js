@@ -1,4 +1,4 @@
-import 'dotenv/config'
+import { config } from 'dotenv'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -6,6 +6,7 @@ import { defineConfig } from 'vite'
 
 const require = createRequire(import.meta.url)
 const file = path => fileURLToPath(new URL(path, import.meta.url))
+config({ path: file('./.env'), quiet: true })
 const pouchdb = readFileSync(require.resolve('pouchdb/dist/pouchdb.min.js'))
 
 export default defineConfig({
