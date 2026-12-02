@@ -13,7 +13,16 @@
       section { border: 1px solid #d1d1ca; border-radius: .75rem; padding: 1.25rem; background: white; }
       h2 { font-size: 1rem; margin: 0 0 .5rem; }
       p { margin: 0; overflow-wrap: anywhere; }
-      .schema { margin-top: 1rem; }
+      .transactions, .schema { margin-top: 1rem; }
+      fieldset { display: grid; gap: .75rem; border: 0; margin: 0; padding: 0; min-width: 0; }
+      label { display: grid; gap: .25rem; }
+      [hidden] { display: none; }
+      input, select, button { font: inherit; color: inherit; padding: .4rem .6rem; }
+      input, select { width: 100%; }
+      .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; }
+      .actions { display: flex; gap: .5rem; }
+      #transaction-result { min-width: 0; }
+      #transaction-result p { margin-top: .75rem; }
       pre { margin-bottom: 0; overflow-x: auto; }
    </style>
    <script src="/pouchdb.js"></script>
@@ -31,6 +40,38 @@
             <p id="remote-status" role="status">Checking backend connection…</p>
          </section>
       </div>
+      <section class="transactions">
+         <h2>Browser transactions</h2>
+         <form id="transaction-form">
+            <fieldset disabled>
+               <div class="fields">
+                  <label>Table
+                     <select name="table">
+                        <option value="stables">Stables</option>
+                        <option value="horses">Horses</option>
+                     </select>
+                  </label>
+                  <label>Row ID
+                     <input name="id" required>
+                  </label>
+                  <label>Name for insert
+                     <input name="name" required>
+                  </label>
+                  <label id="stable-field" hidden>Stable ID for insert
+                     <input name="stableId" disabled required>
+                  </label>
+               </div>
+               <div class="actions">
+                  <button type="submit" value="get" formnovalidate>Get</button>
+                  <button type="submit" value="insert">Insert</button>
+               </div>
+            </fieldset>
+         </form>
+         <div id="transaction-result" role="status" aria-atomic="true">
+            <p id="transaction-status"></p>
+            <pre id="transaction-value" hidden></pre>
+         </div>
+      </section>
       <section class="schema">
          <h2>Shared schema</h2>
          <pre id="schema"></pre>
@@ -42,17 +83,65 @@
 
       const local = document.querySelector('#local-status')
       const remote = document.querySelector('#remote-status')
+      const form = document.querySelector('#transaction-form')
+      const controls = form.querySelector('fieldset')
+      const tableInput = form.elements.namedItem('table')
+      const idInput = form.elements.namedItem('id')
+      const nameInput = form.elements.namedItem('name')
+      const stableInput = form.elements.namedItem('stableId')
+      const stableField = document.querySelector('#stable-field')
+      const status = document.querySelector('#transaction-status')
+      const result = document.querySelector('#transaction-value')
+      let client
+
       document.querySelector('#schema').textContent = JSON.stringify(schema, null, 2)
+
+      function updateFields() {
+         const isHorse = tableInput.value === 'horses'
+         stableField.hidden = !isHorse
+         stableInput.disabled = !isHorse
+      }
+
+      tableInput.addEventListener('change', updateFields)
+      updateFields()
+
+      form.addEventListener('submit', async event => {
+         event.preventDefault()
+         if (controls.disabled || !idInput.reportValidity()) return
+
+         const method = event.submitter?.value ?? 'get'
+         const tableName = tableInput.value
+         const id = idInput.value
+         const row = { _id: id, name: nameInput.value }
+         if (tableName === 'horses') row.stable_id = stableInput.value
+
+         controls.disabled = true
+         result.hidden = true
+         status.textContent = ''
+         try {
+            const transaction = await client.transaction(tx => {
+               const table = tx.table(tableName)
+               return method === 'insert' ? table.insert(row) : table.get(id)
+            })
+            status.textContent = method === 'insert'
+               ? 'Row inserted.'
+               : transaction.value === null ? 'Row not found.' : 'Row found.'
+            result.textContent = JSON.stringify(transaction, null, 2)
+            result.hidden = false
+         } catch (error) {
+            status.textContent = `Transaction failed. ${error.message}`
+         } finally {
+            controls.disabled = false
+            event.submitter?.focus()
+         }
+      })
 
       async function checkLocal() {
          try {
-            const client = await openClient({ name: 'atomic-pouch-demo', schema, schemaVersion })
-            try {
-               const info = await client.database.info()
-               local.textContent = `Open · ${info.db_name} · schema v${client.schemaVersion}`
-            } finally {
-               await client.database.close()
-            }
+            client = await openClient({ name: 'atomic-pouch-demo', schema, schemaVersion })
+            const info = await client.database.info()
+            local.textContent = `Open · ${info.db_name} · schema v${client.schemaVersion}`
+            controls.disabled = false
          } catch (error) {
             local.textContent = `Unavailable · ${error.message}`
          }

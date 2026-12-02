@@ -259,8 +259,12 @@ npm install
 npx vite
 ```
 
-Open the URL Vite prints. The page opens a local PouchDB database and
-shows the shared schema for stables and horses.
+Open the URL Vite prints. In **Browser transactions**, select **Stables**,
+enter a row ID and name, then click **Insert**. Click **Get** with the same
+ID to retrieve the saved row. To insert a horse, select **Horses** and
+provide an existing stable ID along with the horse's row ID and name.
+The demo displays the transaction result or any error. Rows are saved in
+the browser's local PouchDB database.
 
 To enable the CouchDB status check, start the Express API in a second terminal.
 
