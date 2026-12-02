@@ -10,6 +10,7 @@ const auth = process.env.COUCHDB_USER
    ? { username: process.env.COUCHDB_USER, password: process.env.COUCHDB_PASSWORD }
    : undefined
 const port = Number(process.env.PORT ?? 3000)
+
 const couch = await openServer({ url, auth, schema, schemaVersion })
 
 const app = express()

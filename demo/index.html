@@ -1,79 +1,79 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Atomic Pouch Demo</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; background: #f5f5f2; color: #000; font: 1rem/1.5 system-ui, sans-serif; }
-    main { max-width: 56rem; margin: 0 auto; padding: clamp(1rem, 5vw, 4rem); }
-    h1 { margin: 0 0 1.5rem; font-size: clamp(2rem, 5vw, 3rem); }
-    .connections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; }
-    section { border: 1px solid #d1d1ca; border-radius: .75rem; padding: 1.25rem; background: white; }
-    h2 { font-size: 1rem; margin: 0 0 .5rem; }
-    p { margin: 0; overflow-wrap: anywhere; }
-    .schema { margin-top: 1rem; }
-    pre { margin-bottom: 0; overflow-x: auto; }
-  </style>
-  <script src="/pouchdb.js"></script>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>Atomic Pouch Demo</title>
+   <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #f5f5f2; color: #000; font: 1rem/1.5 system-ui, sans-serif; }
+      main { max-width: 56rem; margin: 0 auto; padding: clamp(1rem, 5vw, 4rem); }
+      h1 { margin: 0 0 1.5rem; font-size: clamp(2rem, 5vw, 3rem); }
+      .connections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; }
+      section { border: 1px solid #d1d1ca; border-radius: .75rem; padding: 1.25rem; background: white; }
+      h2 { font-size: 1rem; margin: 0 0 .5rem; }
+      p { margin: 0; overflow-wrap: anywhere; }
+      .schema { margin-top: 1rem; }
+      pre { margin-bottom: 0; overflow-x: auto; }
+   </style>
+   <script src="/pouchdb.js"></script>
 </head>
 <body>
-  <main>
-    <h1>Atomic Pouch Demo</h1>
-    <div class="connections">
-      <section>
-        <h2>Browser PouchDB</h2>
-        <p id="local-status" role="status">Opening local database…</p>
+   <main>
+      <h1>Atomic Pouch Demo</h1>
+      <div class="connections">
+         <section>
+            <h2>Browser PouchDB</h2>
+            <p id="local-status" role="status">Opening local database…</p>
+         </section>
+         <section>
+            <h2>Backend CouchDB</h2>
+            <p id="remote-status" role="status">Checking backend connection…</p>
+         </section>
+      </div>
+      <section class="schema">
+         <h2>Shared schema</h2>
+         <pre id="schema"></pre>
       </section>
-      <section>
-        <h2>Backend CouchDB</h2>
-        <p id="remote-status" role="status">Checking backend connection…</p>
-      </section>
-    </div>
-    <section class="schema">
-      <h2>Shared schema</h2>
-      <pre id="schema"></pre>
-    </section>
-  </main>
-  <script type="module">
-    import { openClient } from 'atomic-pouch/client'
-    import { schema, schemaVersion } from './schema.js'
+   </main>
+   <script type="module">
+      import { openClient } from 'atomic-pouch/client'
+      import { schema, schemaVersion } from './schema.js'
 
-    const local = document.querySelector('#local-status')
-    const remote = document.querySelector('#remote-status')
-    document.querySelector('#schema').textContent = JSON.stringify(schema, null, 2)
+      const local = document.querySelector('#local-status')
+      const remote = document.querySelector('#remote-status')
+      document.querySelector('#schema').textContent = JSON.stringify(schema, null, 2)
 
-    async function checkLocal() {
-       try {
-          const client = await openClient({ name: 'atomic-pouch-demo', schema, schemaVersion })
-          try {
-             const info = await client.database.info()
-             local.textContent = `Open · ${info.db_name} · schema v${client.schemaVersion}`
-          } finally {
-             await client.database.close()
-          }
-       } catch (error) {
-          local.textContent = `Unavailable · ${error.message}`
-       }
-    }
-
-    async function checkRemote() {
-       try {
-          const response = await fetch('/api/status', { cache: 'no-store' })
-      if (!response.headers.get('content-type')?.includes('application/json')) {
-         throw new Error('Express backend is unavailable')
+      async function checkLocal() {
+         try {
+            const client = await openClient({ name: 'atomic-pouch-demo', schema, schemaVersion })
+            try {
+               const info = await client.database.info()
+               local.textContent = `Open · ${info.db_name} · schema v${client.schemaVersion}`
+            } finally {
+               await client.database.close()
+            }
+         } catch (error) {
+            local.textContent = `Unavailable · ${error.message}`
+         }
       }
-          const status = await response.json()
-          if (!response.ok) throw new Error(status.error)
-          remote.textContent = `Open · ${status.name} · schema v${status.schemaVersion}`
-       } catch (error) {
-          remote.textContent = `Unavailable · ${error.message}`
-       }
-    }
 
-    void checkLocal()
-    void checkRemote()
-  </script>
+      async function checkRemote() {
+         try {
+            const response = await fetch('/api/status', { cache: 'no-store' })
+            if (!response.headers.get('content-type')?.includes('application/json')) {
+               throw new Error('Express backend is unavailable')
+            }
+            const status = await response.json()
+            if (!response.ok) throw new Error(status.error)
+            remote.textContent = `Open · ${status.name} · schema v${status.schemaVersion}`
+         } catch (error) {
+            remote.textContent = `Unavailable · ${error.message}`
+         }
+      }
+
+      void checkLocal()
+      void checkRemote()
+   </script>
 </body>
 </html>

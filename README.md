@@ -62,9 +62,7 @@ const server = await openServer({
 })
 ```
 
-`COUCHDB_DATABASE_URL` includes the database name, for example
-`http://localhost:5984/stables`. The server can create the database if the
-credentials allow it. Both openers return `{ database, schema, schemaVersion }`.
+Both openers return `{ database, schema, schemaVersion }`.
 Call `database.close()` to release the handle.
 
 The client records the version in `_local/atomic-pouch-schema`, and the server
@@ -73,30 +71,7 @@ reject version mismatches. This initial implementation covers schema
 registration and database opening. The access and sync APIs below describe
 the proposed next layers.
 
-## Runnable demo
-
-Install dependencies and start the frontend with Node.js 20.19+ or 22.12+.
-
-```sh
-npm install
-npx vite
-```
-
-Open the URL Vite prints. The page opens a local PouchDB database and
-shows the shared schema for stables and horses.
-
-To enable the CouchDB status check, start the Express API in a second terminal.
-
-```sh
-COUCHDB_DATABASE_URL=http://127.0.0.1:5984/atomic-pouch-demo \
-COUCHDB_USER=admin COUCHDB_PASSWORD=your-password npm run demo
-```
-
-Express exposes `GET /api/status` on port 3000. Vite proxies requests to
-that endpoint. Put `PORT` in the root `.env` file to set the API port
-used by Express and the proxy. The CouchDB settings can also go in that file.
-
-Example:
+Examples of schema definitions:
 ```
 import { defineSchema } from 'atomic-pouch'
 
@@ -159,12 +134,12 @@ export const schema = defineSchema({
       }
    },
 
-   // relations (here: many-to-many between `user` and `group`) need to be explicitely defined
+   // many-to-many relation between `user` and `group` is explicitely defined in a separate table
    user_group_relation: {
       fields: {
          _id: { type: 'string', primaryKey: true },
          user_id: { type: 'string', required: true,        linkTo: { table: 'user', onDelete: 'restrict' } },
-         group_id: { type: 'string', required: true,        linkTo: { table: 'group', onDelete: 'restrict' } },
+         group_id: { type: 'string', required: true,       linkTo: { table: 'group', onDelete: 'restrict' } },
       },
       unique: [['user_id', 'group_id']],
    },
@@ -189,25 +164,25 @@ db.transaction(async tx => …) with five methods on tx.table(name):
 For example, record a stable visit and an examination for each of its horses in one transaction:
 ```
 const { commitId, value } = await db.transaction(async tx => {
-  const horses = await tx.table('horses').find({
-    where: { stable_id: stableId },
-  })
+   const horses = await tx.table('horses').find({
+      where: { stable_id: stableId },
+   })
 
-  const visit = await tx.table('examinations').insert({
-    _id: examinationId,
-    stable_id: stableId,
-    date: examinationDate,
-  })
+   const visit = await tx.table('examinations').insert({
+      _id: examinationId,
+      stable_id: stableId,
+      date: examinationDate,
+   })
 
-  for (const horse of horses) {
-    await tx.table('horseExamination').insert({
-      _id: crypto.randomUUID(),
-      horse_id: horse._id,
-      examination_id: visit._id,
-    })
-  }
+   for (const horse of horses) {
+      await tx.table('horseExamination').insert({
+         _id: crypto.randomUUID(),
+         horse_id: horse._id,
+         examination_id: visit._id,
+      })
+   }
 
-  return visit
+   return visit
 })
 ```
 An insert is immediately visible to later reads in the callback. If the callback throws or commit validation fails, the whole transaction rolls back.
@@ -222,7 +197,71 @@ If the server rejects it, Atomic Pouch should remove its effects from the client
 A trusted server-side component needs to decide whether a whole transaction is accepted, through a commit endpoint.
 
 1. The client commits locally and submits the transaction with a stable commit ID.
-2. The backend checks permissions and constraints against the current accepted state. It coordinates competing commits so two proposals cannot both claim the same unique key.
+2. The backend checks permissions and constraints against the current accepted state. It coordinates competing commits so two proposals cannot both claim the same unique key. (?)
 3. For an accepted transaction, the backend stages the row versions in CouchDB and then publishes a commit record. Atomic Pouch exposes the versions together once it has the commit record and all versions that belong in that replica. For a rejected transaction, the backend records the reason under the same commit ID.
 
 That makes sync bidirectional at the application level. Clients send proposals upstream, and the backend sends accepted changes and commit decisions downstream. The backend is the sole publisher of authoritative commits.
+
+
+## Method
+
+C'est une forme simplifiée de MVCC (Multi-Version Concurrency Control).
+Au lieu de modifier directement les documents existants, on écrit de nouvelles versions associées à une transaction.
+```
+{
+  _id: 'account-A:version-2',
+  entityId: 'account-A',
+  transactionId: 'tx-123',
+  balance: 900
+}
+```
+```
+{
+  _id: 'account-B:version-2',
+  entityId: 'account-B',
+  transactionId: 'tx-123',
+  balance: 600
+}
+```
+
+Puis, lorsque toutes les écritures sont terminées, on publie un document de validation :
+```
+{
+  _id: 'commit:tx-123',
+  documents: [
+    'account-A:version-2',
+    'account-B:version-2'
+  ]
+}
+```
+Le document de commit étant unique, sa création est atomique.
+
+La couche de lecture ne considère une nouvelle version comme visible que si :
+- Le document de commit existe.
+- Tous les documents référencés sont présents.
+- La transaction est valide selon les règles de concurrence retenues.
+
+
+## Runnable demo
+
+Install dependencies and start the frontend with Node.js 20.19+ or 22.12+.
+
+```sh
+npm install
+npx vite
+```
+
+Open the URL Vite prints. The page opens a local PouchDB database and
+shows the shared schema for stables and horses.
+
+To enable the CouchDB status check, start the Express API in a second terminal.
+
+```sh
+COUCHDB_DATABASE_URL=http://127.0.0.1:5984/atomic-pouch-demo \
+COUCHDB_USER=admin COUCHDB_PASSWORD=your-password npm run demo
+```
+
+Express exposes `GET /api/status` on port 3000. Vite proxies requests to
+that endpoint. Put `PORT` in the root `.env` file to set the API port
+used by Express and the proxy. The CouchDB settings can also go in that file.
+
