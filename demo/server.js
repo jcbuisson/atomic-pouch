@@ -1,7 +1,7 @@
 import 'dotenv/config'
 import express from 'express'
 import { openServer } from 'atomic-pouch/server'
-import { ConstraintError, readSnapshot } from '../src/transaction.js'
+import { ConstraintError, readSnapshot, versionId } from '../src/transaction.js'
 import { schema, schemaVersion } from './schema.js'
 
 const url = process.env.COUCHDB_DATABASE_URL
@@ -37,9 +37,9 @@ const submissions = new Map()
 
 app.post('/api/commits', async (request, response) => {
    const { proposalId, entries } = request.body ?? {}
-   if (typeof proposalId !== 'string' || !/^version:[\da-f-]{36}:0$/i.test(proposalId) ||
-       !Array.isArray(entries) || !entries.length ||
-       entries.some(entry => !entry || !Object.hasOwn(schema, entry.name))) {
+   if (!Array.isArray(entries) || !entries.length ||
+       entries.some(entry => !entry || !Object.hasOwn(schema, entry.name)) ||
+       !isProposalId(proposalId, entries[0])) {
       return response.status(400).json({ error: 'Invalid transaction proposal' })
    }
 
@@ -48,6 +48,14 @@ app.post('/api/commits', async (request, response) => {
    }
    response.json(await submissions.get(proposalId))
 })
+
+function isProposalId(id, { name, row }) {
+   if (typeof id !== 'string') return false
+   if (/^version:[\da-f-]{36}:0$/i.test(id)) return true
+   const attemptId = /:([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(id)?.[1]
+   return Boolean(attemptId && typeof name === 'string' && typeof row?._id === 'string' &&
+      id === versionId(name, row._id, attemptId))
+}
 
 async function decide(proposalId, entries) {
    const decisionId = 'decision:' + proposalId

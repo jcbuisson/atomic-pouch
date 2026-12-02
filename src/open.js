@@ -25,7 +25,17 @@ export async function openDatabase(database, schema, schemaVersion, metadataId) 
          )
       }
 
-      return { database, schema, schemaVersion, transaction: createTransaction(database, schema) }
+      const transaction = createTransaction(database, schema)
+      return {
+         database,
+         schema,
+         schemaVersion,
+         transaction,
+         async get(tableName, entityId) {
+            const { value } = await transaction(tx => tx.table(tableName).get(entityId))
+            return value
+         },
+      }
    } catch (error) {
       await database.close().catch(() => {})
       throw error

@@ -1,4 +1,4 @@
-import { readSnapshot } from '../src/transaction.js'
+import { readSnapshot, versionId } from '../src/transaction.js'
 
 export function startSync(database, { onStatus, onRejection }) {
    let running = false
@@ -67,7 +67,7 @@ async function importCommit(database, { commitId, entries }) {
    const documents = []
    for (const { name, row } of entries) {
       const { _id: entityId, ...fields } = row
-      const _id = `version:${transactionId}:${documents.length}`
+      const _id = versionId(name, entityId, transactionId)
       await putIfNew(database, { ...fields, _id, tableName: name, entityId, transactionId })
       documents.push(_id)
    }

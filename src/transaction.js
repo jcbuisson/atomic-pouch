@@ -60,7 +60,7 @@ export function createTransaction(database, schema) {
          const documents = []
          for (const { name, row } of pending.values()) {
             const { _id: entityId, ...fields } = row
-            const _id = `version:${attemptId}:${documents.length}`
+            const _id = versionId(name, entityId, attemptId)
             await database.put({ ...fields, _id, tableName: name, entityId, transactionId })
             documents.push(_id)
          }
@@ -77,6 +77,14 @@ export function createTransaction(database, schema) {
          }
       }
    }
+}
+
+export function versionId(table, entityId, attemptId) {
+   return `version:${encodeIdPart(table)}:${encodeIdPart(entityId)}:${attemptId}`
+}
+
+function encodeIdPart(value) {
+   return encodeURIComponent(JSON.stringify(value).slice(1, -1))
 }
 
 function rowKey(name, id) {

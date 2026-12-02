@@ -62,7 +62,7 @@ const server = await openServer({
 })
 ```
 
-Both openers return `{ database, schema, schemaVersion, transaction }`.
+Both openers return `{ database, schema, schemaVersion, transaction, get }`.
 Call `database.close()` to release the handle.
 
 The client records the version in `_local/atomic-pouch-schema`, and the server
@@ -150,42 +150,45 @@ export const schema = defineSchema({
 
 # Access API
 
-db.transaction(async tx => …) with five methods on tx.table(name):
+Use `db.get(tableName, entityId)` for a standalone read on either a client or
+a server handle. Pass the schema's table name and the row's original `_id`.
+The method returns the row directly, or `null` if it is absent from the
+current snapshot.
 
-| Method                          | Behavior |
-|---                              |---|
-| get(id)                         | Returns the row by primary key, or null if it’s absent from the transaction’s view. |
-| find({ where, orderBy, limit }) | Returns matching rows. Start with equality filters such as { stable_id: 'stable-17' }. |
-| insert(row)                     | Inserts and returns the row. The caller supplies the _id. An existing key is an error. |
-| update(id, changes)             | Patches and returns an existing row. Omitted fields retain their values. A missing row or a change to _id is an error. |
-| delete(id)                      | Deletes an existing row, subject to the schema’s onDelete rules. A missing row is an error. |
-
-For example, record a stable visit and an examination for each of its horses in one transaction:
+```js
+const horse = await client.get('horses', 'horse-42')
 ```
-const { commitId, value } = await db.transaction(async tx => {
-   const horses = await tx.table('horses').find({
-      where: { stable_id: stableId },
+
+Use `db.transaction(async tx => …)` to read and insert rows in one
+transaction. The following methods are available on `tx.table(name)`.
+
+| Method | Behavior |
+|---|---|
+| `get(id)` | Returns the row by primary key, or `null` if it is absent from the transaction's view. |
+| `insert(row)` | Inserts and returns the row. Supply an `_id` that is unused in the table. |
+
+The planned transaction methods are `find({ where, orderBy, limit })`,
+`update(id, changes)`, and `delete(id)`.
+
+This transaction uses the demo schema to insert a stable and a horse, then
+reads the horse from within the same transaction.
+
+```js
+const { commitId, value: horse } = await client.transaction(async tx => {
+   await tx.table('stables').insert({ _id: 'stable-17', name: 'North Stable' })
+   await tx.table('horses').insert({
+      _id: 'horse-42',
+      name: 'Mistral',
+      stable_id: 'stable-17',
    })
-
-   const visit = await tx.table('examinations').insert({
-      _id: examinationId,
-      stable_id: stableId,
-      date: examinationDate,
-   })
-
-   for (const horse of horses) {
-      await tx.table('horseExamination').insert({
-         _id: crypto.randomUUID(),
-         horse_id: horse._id,
-         examination_id: visit._id,
-      })
-   }
-
-   return visit
+   return tx.table('horses').get('horse-42')
 })
 ```
-An insert is immediately visible to later reads in the callback. If the callback throws or commit validation fails, the whole transaction rolls back.
-Validate foreign keys, uniqueness, and delete rules against the transaction’s final state .
+
+An insert is immediately visible to later reads in the callback. Commit
+validation checks foreign keys and uniqueness against the transaction's
+final state. If the callback throws or validation fails, none of its inserts
+become visible outside the callback.
 
 Reads use a snapshot taken before the callback starts. A transaction with no
 inserts returns `{ commitId: null, value }`. Writers validate inserts against
@@ -215,7 +218,7 @@ C'est une forme simplifiée de MVCC (Multi-Version Concurrency Control).
 Au lieu de modifier directement les documents existants, on écrit de nouvelles versions associées à une transaction.
 ```
 {
-  _id: 'account-A:version-2',
+  _id: 'version:accounts:account-A:4f7b2281-ef54-42dd-92dc-9ece3ff52723',
   tableName: 'accounts',
   entityId: 'account-A',
   transactionId: 'tx-123',
@@ -224,7 +227,7 @@ Au lieu de modifier directement les documents existants, on écrit de nouvelles 
 ```
 ```
 {
-  _id: 'account-B:version-2',
+  _id: 'version:accounts:account-B:4f7b2281-ef54-42dd-92dc-9ece3ff52723',
   tableName: 'accounts',
   entityId: 'account-B',
   transactionId: 'tx-123',
@@ -237,12 +240,14 @@ Puis, lorsque toutes les écritures sont terminées, on publie un document de va
 {
   _id: 'commit:tx-123',
   documents: [
-    'account-A:version-2',
-    'account-B:version-2'
+    'version:accounts:account-A:4f7b2281-ef54-42dd-92dc-9ece3ff52723',
+    'version:accounts:account-B:4f7b2281-ef54-42dd-92dc-9ece3ff52723'
   ]
 }
 ```
 Le document de commit étant unique, sa création est atomique.
+Les identifiants des versions incluent la table et l'identifiant de la ligne.
+Un UUID distingue les versions écrites par des tentatives concurrentes.
 
 La couche de lecture ne considère une nouvelle version comme visible que si :
 - Le document de commit existe.
@@ -261,12 +266,24 @@ npx vite
 
 You can run `npx vite` from the project root or from `demo/`.
 
-Open the URL Vite prints. In **Browser transactions**, select **Stables**,
-enter a row ID and name, then click **Insert**. Click **Get** with the same
-ID to retrieve the saved row. To insert a horse, select **Horses** and
-provide an existing stable ID along with the horse's row ID and name.
-The demo displays the transaction result or any error. Rows are saved in
-the browser's local PouchDB database.
+Open the URL Vite prints and use **Browser transactions**.
+
+1. Select **Stables**, enter `stable-17` as the **Row ID** and **North Stable**
+   as the name, then click **Insert**.
+2. Select **Horses**, enter `horse-42` as the **Row ID**, **Mistral** as the
+   name, and `stable-17` as the **Stable ID for insert**. Click **Insert**.
+3. Keep **Horses** selected and enter `horse-42` as the **Row ID**, then
+   click **Get**. The demo calls `client.get('horses', 'horse-42')` and
+   displays the row directly. Try an unused Row ID to see **Row not found**.
+
+**Get** needs only the selected table and **Row ID**. **Stable ID for insert**
+links a new horse to an existing stable. **Insert** displays the returned
+row and commit ID. Rows are saved in the browser's local PouchDB database.
+
+Use **PouchDB documents** to inspect raw local documents. Type the first
+characters of an ID to see up to 30 matching suggestions, or paste the exact
+`_id`. Look up the commit ID returned by **Insert**, then look up any ID in
+that commit's `documents` array to view the corresponding row version.
 
 To enable replication, start the Express API in a second terminal.
 

@@ -13,7 +13,7 @@
       section { border: 1px solid #d1d1ca; border-radius: .75rem; padding: 1.25rem; background: white; }
       h2 { font-size: 1rem; margin: 0 0 .5rem; }
       p { margin: 0; overflow-wrap: anywhere; }
-      .transactions, .schema { margin-top: 1rem; }
+      .transactions, .documents { margin-top: 1rem; }
       fieldset { display: grid; gap: .75rem; border: 0; margin: 0; padding: 0; min-width: 0; }
       label { display: grid; gap: .25rem; }
       [hidden] { display: none; }
@@ -22,7 +22,7 @@
       .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; }
       .actions { display: flex; gap: .5rem; }
       #transaction-result { min-width: 0; }
-      #transaction-result p { margin-top: .75rem; }
+      #transaction-result p, #document-status:not(:empty) { margin-top: .75rem; }
       pre { margin-bottom: 0; overflow-x: auto; }
    </style>
    <script src="/pouchdb.js"></script>
@@ -74,9 +74,21 @@
             <pre id="transaction-value" hidden></pre>
          </div>
       </section>
-      <section class="schema">
-         <h2>Shared schema</h2>
-         <pre id="schema"></pre>
+      <section class="documents">
+         <h2>PouchDB documents</h2>
+         <form id="document-form">
+            <fieldset disabled>
+               <label>Document ID
+                  <input name="documentId" list="document-ids" required autocomplete="off" spellcheck="false" autocapitalize="off">
+                  <datalist id="document-ids"></datalist>
+               </label>
+               <div class="actions">
+                  <button type="submit">Show document</button>
+               </div>
+            </fieldset>
+         </form>
+         <p id="document-status" role="status"></p>
+         <pre id="document-value" hidden></pre>
       </section>
    </main>
    <script type="module">
@@ -97,10 +109,15 @@
       const stableField = document.querySelector('#stable-field')
       const status = document.querySelector('#transaction-status')
       const result = document.querySelector('#transaction-value')
+      const documentForm = document.querySelector('#document-form')
+      const documentControls = documentForm.querySelector('fieldset')
+      const documentId = documentForm.elements.namedItem('documentId')
+      const documentIds = document.querySelector('#document-ids')
+      const documentStatus = document.querySelector('#document-status')
+      const documentValue = document.querySelector('#document-value')
       let client
       let sync
-
-      document.querySelector('#schema').textContent = JSON.stringify(schema, null, 2)
+      let suggestionRequest = 0
 
       function updateFields() {
          const isHorse = tableInput.value === 'horses'
@@ -125,20 +142,62 @@
          result.hidden = true
          status.textContent = ''
          try {
-            const transaction = await client.transaction(tx => {
-               const table = tx.table(tableName)
-               return method === 'insert' ? table.insert(row) : table.get(id)
-            })
+            const value = method === 'insert'
+               ? await client.transaction(tx => tx.table(tableName).insert(row))
+               : await client.get(tableName, id)
             status.textContent = method === 'insert'
                ? 'Row inserted.'
-               : transaction.value === null ? 'Row not found.' : 'Row found.'
-            result.textContent = JSON.stringify(transaction, null, 2)
+               : value === null ? 'Row not found.' : 'Row found.'
+            result.textContent = JSON.stringify(value, null, 2)
             result.hidden = false
             if (method === 'insert') void sync()
          } catch (error) {
             status.textContent = `Transaction failed. ${error.message}`
          } finally {
             controls.disabled = false
+            event.submitter?.focus()
+         }
+      })
+
+      async function suggestDocumentIds() {
+         const request = ++suggestionRequest
+         const prefix = documentId.value
+         documentIds.replaceChildren()
+         try {
+            const { rows } = await client.database.allDocs({ startkey: prefix, limit: 30 })
+            if (request !== suggestionRequest) return
+            const options = rows.filter(({ id }) => id.startsWith(prefix))
+               .map(({ id }) => new Option(id, id))
+            documentIds.replaceChildren(...options)
+         } catch (error) {
+            if (request === suggestionRequest) {
+               documentStatus.textContent = `Could not load document IDs. ${error.message}`
+            }
+         }
+      }
+
+      documentId.addEventListener('focus', suggestDocumentIds)
+      documentId.addEventListener('input', suggestDocumentIds)
+
+      documentForm.addEventListener('submit', async event => {
+         event.preventDefault()
+         if (documentControls.disabled) return
+
+         suggestionRequest++
+         documentControls.disabled = true
+         documentStatus.textContent = ''
+         documentValue.hidden = true
+         try {
+            const doc = await client.database.get(documentId.value)
+            documentValue.textContent = JSON.stringify(doc, null, 2)
+            documentValue.hidden = false
+            documentStatus.textContent = 'Document found.'
+         } catch (error) {
+            documentStatus.textContent = error.status === 404
+               ? 'Document not found.'
+               : `Lookup failed. ${error.message}`
+         } finally {
+            documentControls.disabled = false
             event.submitter?.focus()
          }
       })
@@ -158,6 +217,7 @@
                },
             })
             controls.disabled = false
+            documentControls.disabled = false
          } catch (error) {
             local.textContent = `Unavailable · ${error.message}`
          }
