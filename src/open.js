@@ -1,3 +1,5 @@
+import { createTransaction } from './transaction.js'
+
 export async function openDatabase(database, schema, schemaVersion, metadataId) {
    try {
       await database.info()
@@ -23,7 +25,7 @@ export async function openDatabase(database, schema, schemaVersion, metadataId) 
          )
       }
 
-      return { database, schema, schemaVersion }
+      return { database, schema, schemaVersion, transaction: createTransaction(database, schema) }
    } catch (error) {
       await database.close().catch(() => {})
       throw error

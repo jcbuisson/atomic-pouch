@@ -19,9 +19,12 @@ export async function openServer({ url, auth, schema, schemaVersion = 1 }) {
 }
 
 function couchDatabase(endpoint, { username, password }) {
-   async function request(method, id, document) {
+   async function request(method, id, document, query) {
       const url = new URL(endpoint)
       if (id !== undefined) url.pathname += '/' + encodeURIComponent(id)
+      for (const [key, value] of Object.entries(query ?? {})) {
+         url.searchParams.set(key, JSON.stringify(value))
+      }
       const headers = { Accept: 'application/json' }
       if (username || password) {
          headers.Authorization = 'Basic ' + Buffer.from(
@@ -56,6 +59,11 @@ function couchDatabase(endpoint, { username, password }) {
       },
       get: id => request('GET', id),
       put: document => request('PUT', document._id, document),
+      allDocs({ keys, ...query }) {
+         return keys === undefined
+            ? request('GET', '_all_docs', undefined, query)
+            : request('POST', '_all_docs', { keys }, query)
+      },
       async close() {},
    }
 }

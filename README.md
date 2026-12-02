@@ -7,7 +7,7 @@ Elle utilise CouchDB comme moteur de stockage sur le serveur, et PouchDB sur cha
 Il n'y a qu'une seule base CouchDB pour une application donnée.
 Une réplication bi-directionnelle sélective entre CouchDB et PouchDB est utilisée.
 
-Chaque document métier dans CouchDB représente une ligne d'une table. Un attribut "__type" indique le nom de la table.
+Chaque document métier dans CouchDB représente une version d'une ligne. L'attribut "tableName" indique le nom de la table.
 Les attributs métier de la table sont directement des attributs de même nom du document.
 Les exemples de la documentation font référence à un projet de gestion d'écuries, avec les tables:
 - "users": un utilisateur, avec un attribut 'role' ('salesman' ou 'admin')
@@ -62,14 +62,13 @@ const server = await openServer({
 })
 ```
 
-Both openers return `{ database, schema, schemaVersion }`.
+Both openers return `{ database, schema, schemaVersion, transaction }`.
 Call `database.close()` to release the handle.
 
 The client records the version in `_local/atomic-pouch-schema`, and the server
 records it in `atomic-pouch:schema`. The openers initialize a missing marker and
-reject version mismatches. This initial implementation covers schema
-registration and database opening. The access and sync APIs below describe
-the proposed next layers.
+reject version mismatches. Both handles support `transaction` with `get` and
+`insert`. The remaining access methods and the sync protocol are planned.
 
 Examples of schema definitions:
 ```
@@ -188,6 +187,13 @@ const { commitId, value } = await db.transaction(async tx => {
 An insert is immediately visible to later reads in the callback. If the callback throws or commit validation fails, the whole transaction rolls back.
 Validate foreign keys, uniqueness, and delete rules against the transaction’s final state .
 
+Reads use a snapshot taken before the callback starts. A transaction with no
+inserts returns `{ commitId: null, value }`. Writers validate inserts against
+the latest committed state and compete to create the next commit record. A
+writer that loses this race validates again against the winning commit before
+retrying publication. Staged versions become visible together once their
+commit record and every referenced version are present.
+
 ## Local commit and server acceptance
 
 Local commit and server acceptance are two distinct states.
@@ -210,6 +216,7 @@ Au lieu de modifier directement les documents existants, on écrit de nouvelles 
 ```
 {
   _id: 'account-A:version-2',
+  tableName: 'accounts',
   entityId: 'account-A',
   transactionId: 'tx-123',
   balance: 900
@@ -218,6 +225,7 @@ Au lieu de modifier directement les documents existants, on écrit de nouvelles 
 ```
 {
   _id: 'account-B:version-2',
+  tableName: 'accounts',
   entityId: 'account-B',
   transactionId: 'tx-123',
   balance: 600

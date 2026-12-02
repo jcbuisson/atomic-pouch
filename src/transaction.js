@@ -1,0 +1,192 @@
+const commitPrefix = 'commit:'
+const sequencePattern = /^commit:tx-(\d{16})$/
+const reservedFields = new Set(['tableName', 'entityId', 'transactionId'])
+
+export function createTransaction(database, schema) {
+   return async function transaction(callback) {
+      let snapshot = await readSnapshot(database)
+      const pending = new Map()
+      let active = true
+      const tx = {
+         table(name) {
+            assertActive()
+            if (!Object.hasOwn(schema, name)) throw new Error(`Unknown table: ${name}`)
+            return {
+               async get(id) {
+                  assertActive()
+                  const key = rowKey(name, id)
+                  const row = pending.get(key)?.row ?? snapshot.rows.get(key)?.row
+                  return row ? structuredClone(row) : null
+               },
+               async insert(input) {
+                  assertActive()
+                  const row = normalizeRow(name, schema[name], input)
+                  const key = rowKey(name, row._id)
+                  if (pending.has(key) || snapshot.rows.has(key)) throw duplicate(name, row._id)
+                  pending.set(key, { name, row })
+                  return structuredClone(row)
+               },
+            }
+         },
+      }
+
+      function assertActive() {
+         if (!active) throw new Error('Transaction callback has finished')
+      }
+
+      let value
+      try {
+         value = await callback(tx)
+      } finally {
+         active = false
+      }
+      if (!pending.size) return { commitId: null, value }
+
+      // Each writer competes for the same next commit ID using a create-only put.
+      // A losing writer validates against the winner before trying the next ID.
+      snapshot = await readSnapshot(database)
+      for (;;) {
+         if (snapshot.incomplete) throw new Error('Cannot commit while published row versions are missing')
+         validateInsertions(schema, snapshot.rows, pending)
+         const sequence = snapshot.sequence + 1
+         if (!Number.isSafeInteger(sequence)) throw new Error('Commit sequence exhausted')
+         const transactionId = 'tx-' + String(sequence).padStart(16, '0')
+         const commitId = commitPrefix + transactionId
+         const attemptId = globalThis.crypto.randomUUID()
+         const documents = []
+         for (const { name, row } of pending.values()) {
+            const { _id: entityId, ...fields } = row
+            const _id = `version:${attemptId}:${documents.length}`
+            await database.put({ ...fields, _id, tableName: name, entityId, transactionId })
+            documents.push(_id)
+         }
+
+         try {
+            await database.put({ _id: commitId, documents })
+            return { commitId, value }
+         } catch (error) {
+            if (error.status !== 409) throw error
+            snapshot = await readSnapshot(database)
+            if (snapshot.sequence < sequence) throw error
+         }
+      }
+   }
+}
+
+function rowKey(name, id) {
+   if (typeof id !== 'string' || id.length === 0) throw new TypeError('Expected a non-empty string _id')
+   return JSON.stringify([name, id])
+}
+
+function duplicate(name, id) {
+   return new Error(`Row already exists: ${name}/${id}`)
+}
+
+async function readSnapshot(database) {
+   const { rows: markers } = await database.allDocs({
+      startkey: commitPrefix,
+      endkey: commitPrefix + '\ufff0',
+      include_docs: true,
+   })
+   const rows = new Map()
+   let sequence = 0
+   let incomplete = false
+   const versionIds = new Set()
+   const commits = []
+   for (const { doc } of markers) {
+      const match = sequencePattern.exec(doc._id)
+      if (match) sequence = Math.max(sequence, Number(match[1]))
+      if (!Array.isArray(doc.documents) || !doc.documents.length ||
+          !doc.documents.every(id => typeof id === 'string')) continue
+      commits.push(doc)
+      for (const id of doc.documents) versionIds.add(id)
+   }
+   if (!versionIds.size) return { rows, sequence, incomplete }
+   const { rows: versions } = await database.allDocs({ keys: [...versionIds], include_docs: true })
+   const byId = new Map(versions.filter(entry => entry.doc && !entry.doc._deleted)
+      .map(entry => [entry.id, entry.doc]))
+
+   for (const commit of commits) {
+      const documents = commit.documents.map(id => byId.get(id))
+      if (documents.some(doc => !doc)) {
+         incomplete = true
+         continue
+      }
+      const transactionId = commit._id.slice(commitPrefix.length)
+      if (documents.some(doc => doc.transactionId !== transactionId ||
+          typeof doc.tableName !== 'string' || typeof doc.entityId !== 'string' || !doc.entityId)) continue
+      for (const doc of documents) {
+         const { _id, _rev, tableName: name, entityId, transactionId, ...fields } = doc
+         rows.set(rowKey(name, entityId), { name, row: { _id: entityId, ...fields } })
+      }
+   }
+   return { rows, sequence, incomplete }
+}
+
+function normalizeRow(name, table, input) {
+   if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError(`Expected a row for ${name}`)
+   }
+   const row = JSON.parse(JSON.stringify(input))
+   if (!row || typeof row !== 'object' || Array.isArray(row) || row._id !== input._id) {
+      throw new TypeError('Expected a serializable row')
+   }
+   for (const key of Object.keys(row)) {
+      if (reservedFields.has(key) || (key.startsWith('_') && key !== '_id')) {
+         throw new TypeError(`Reserved field: ${key}`)
+      }
+   }
+   rowKey(name, row._id)
+   for (const [field, definition] of Object.entries(table.fields ?? {})) {
+      const value = Object.hasOwn(row, field) ? row[field] : undefined
+      if (value == null) {
+         if (definition.required) throw new Error(`Missing required field: ${name}.${field}`)
+         continue
+      }
+      const { type } = definition
+      const validType = type === 'date'
+         ? typeof value === 'string' && Number.isFinite(Date.parse(value))
+         : type === 'integer'
+            ? Number.isSafeInteger(value)
+            : type === 'array' ? Array.isArray(value) : !type || typeof value === type
+      if (!validType || (definition.enum && !definition.enum.includes(value))) {
+         throw new TypeError(`Invalid value for ${name}.${field}`)
+      }
+   }
+   return row
+}
+
+function validateInsertions(schema, committed, pending) {
+   for (const [key, { name, row }] of pending) {
+      if (committed.has(key)) throw duplicate(name, row._id)
+   }
+   const finalRows = new Map([...committed, ...pending])
+   const checkedTables = new Set()
+   for (const { name, row } of pending.values()) {
+      const table = schema[name]
+      for (const [field, definition] of Object.entries(table.fields ?? {})) {
+         const target = definition.linkTo?.table
+         if (target && Object.hasOwn(row, field) && row[field] != null &&
+             !finalRows.has(rowKey(target, row[field]))) {
+            throw new Error(`Missing referenced row for ${name}.${field}: ${row[field]}`)
+         }
+      }
+      if (checkedTables.has(name)) continue
+      checkedTables.add(name)
+      const constraints = [
+         ...(table.unique ?? []),
+         ...Object.entries(table.fields ?? {}).filter(([, field]) => field.unique).map(([field]) => [field]),
+      ]
+      for (const fields of constraints) {
+         const seen = new Set()
+         for (const entry of finalRows.values()) {
+            if (entry.name !== name) continue
+            const values = fields.map(field => Object.hasOwn(entry.row, field) ? entry.row[field] : undefined)
+            if (values.some(value => value == null)) continue
+            const key = JSON.stringify(values)
+            if (seen.has(key)) throw new Error(`Unique constraint failed: ${name}(${fields.join(', ')})`)
+            seen.add(key)
+         }
+      }
+   }
+}
