@@ -25,14 +25,13 @@
       #transaction-result p, #document-status:not(:empty) { margin-top: .75rem; }
       pre { margin-bottom: 0; overflow-x: auto; }
    </style>
-   <script src="/pouchdb.js"></script>
 </head>
 <body>
    <main>
       <h1>Atomic Pouch Demo</h1>
       <div class="connections">
          <section>
-            <h2>Browser PouchDB</h2>
+            <h2>Browser RxDB</h2>
             <p id="local-status" role="status">Opening local database…</p>
          </section>
          <section>
@@ -75,7 +74,7 @@
          </div>
       </section>
       <section class="documents">
-         <h2>PouchDB documents</h2>
+         <h2>Local RxDB documents</h2>
          <form id="document-form">
             <fieldset disabled>
                <label>Document ID
@@ -166,7 +165,8 @@
          try {
             const { rows } = await client.database.allDocs({ startkey: prefix, limit: 30 })
             if (request !== suggestionRequest) return
-            const options = rows.filter(({ id }) => id.startsWith(prefix))
+            const options = rows
+               .filter(({ id }) => id.startsWith(prefix))
                .map(({ id }) => new Option(id, id))
             documentIds.replaceChildren(...options)
          } catch (error) {

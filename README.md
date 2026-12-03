@@ -3,9 +3,9 @@ atomic-pouch est une librairie qui permet de simplifier la construction d’appl
 en fournissant aux clients une API analogue à celle d'un ORM relationnel.
 Elle garantit des contraintes d'unicité, permet des suppressions en cascades, des jointures efficaces, des transactions atomiques.
 
-Elle utilise CouchDB comme moteur de stockage sur le serveur, et PouchDB sur chacun des clients.
+Elle utilise CouchDB comme moteur de stockage sur le serveur, et RxDB avec Dexie et IndexedDB sur les clients web.
 Il n'y a qu'une seule base CouchDB pour une application donnée.
-Une réplication bi-directionnelle sélective entre CouchDB et PouchDB est utilisée.
+Le client et le serveur synchronisent les transactions dans les deux sens.
 
 Chaque document métier dans CouchDB représente une version d'une ligne. L'attribut "tableName" indique le nom de la table.
 Les attributs métier de la table sont directement des attributs de même nom du document.
@@ -16,7 +16,7 @@ Les exemples de la documentation font référence à un projet de gestion d'écu
 - "examinations": une visite d'écurie à une certaine date
 - "horseExamination": l'examen d'un cheval lors d'une visite
 
-atomic-pouch ajoute au dessus de PouchDB une couche JS dont l'API permet :
+atomic-pouch fournit une API JavaScript qui permet les opérations suivantes.
 - de définir les tables manipulées, leurs relations et leurs contraintes
 - de garantir leur cohérence relationnelle
 - de fournir une persistance locale
@@ -278,9 +278,9 @@ Open the URL Vite prints and use **Browser transactions**.
 
 **Get** needs only the selected table and **Row ID**. **Stable ID for insert**
 links a new horse to an existing stable. **Insert** displays the returned
-row and commit ID. Rows are saved in the browser's local PouchDB database.
+row and commit ID. Rows are saved in the browser's local RxDB database.
 
-Use **PouchDB documents** to inspect raw local documents. Type the first
+Use **Local RxDB documents** to inspect raw local documents. Type the first
 characters of an ID to see up to 30 matching suggestions, or paste the exact
 `_id`. Look up the commit ID returned by **Insert**, then look up any ID in
 that commit's `documents` array to view the corresponding row version.
@@ -298,9 +298,9 @@ can also go in that file.
 
 The browser submits local commits to Express and checks for accepted CouchDB
 commits every three seconds. Inserts made while Express is unavailable stay
-in PouchDB and are retried automatically. Express validates each proposal in
+in RxDB and are retried automatically. Express validates each proposal in
 a server transaction. Accepted inserts become visible to other browsers
 connected to the same backend. Rejected inserts are removed from the local
-view, with the original proposal and rejection reason retained in PouchDB.
+view, with the original proposal and rejection reason retained in RxDB.
 The demo shares both tables across browsers and is intended for local use.
 
