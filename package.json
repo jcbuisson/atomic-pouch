@@ -17,6 +17,7 @@
     "vite": "^7.3.8"
   },
   "scripts": {
-    "demo": "node demo/server.js"
+    "demo": "node demo/server.js",
+    "test": "node --test"
   }
 }

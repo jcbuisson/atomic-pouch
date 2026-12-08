@@ -37,16 +37,23 @@ export async function openRxStorage(name) {
    const { documents } = rxdb
    let closed = false
 
+   function assertOpen() {
+      if (closed) throw storageError(412, 'Database handle is closed')
+   }
+
    return {
       async info() {
+         assertOpen()
          return { db_name: name }
       },
       async get(id) {
+         assertOpen()
          const doc = await documents.findOne(id).exec()
          if (!doc) throw storageError(404, 'Document not found')
          return unwrap(doc)
       },
       async put({ _id: id, _rev, ...body }) {
+         assertOpen()
          try {
             let doc
             if (_rev === undefined) {
@@ -63,9 +70,18 @@ export async function openRxStorage(name) {
          }
       },
       async allDocs({ keys, startkey, endkey, limit, include_docs } = {}) {
+         assertOpen()
          if (keys !== undefined) {
-            const found = await documents.findByIds(keys).exec()
-            return { rows: keys.map(key => {
+            if (!Array.isArray(keys) || keys.findIndex(key => typeof key !== 'string') !== -1) {
+               throw storageError(400, 'Expected keys to be an array of strings')
+            }
+            if (startkey !== undefined || endkey !== undefined) {
+               throw storageError(400, 'Cannot combine keys with startkey or endkey')
+            }
+            const requested = limit === undefined ? keys : keys.slice(0, Math.max(0, limit))
+            if (!requested.length) return { rows: [] }
+            const found = await documents.findByIds(requested).exec()
+            return { rows: requested.map(key => {
                const doc = found.get(key)
                return doc ? resultRow(doc, include_docs) : { key, error: 'not_found' }
             }) }

@@ -1,7 +1,7 @@
 import pg from 'pg'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { validateOptions } from './open.js'
-import { ConstraintError, rowKey, runTransaction, validateInsertions } from './transaction.js'
+import { canonicalJson, ConstraintError, rowKey, runTransaction, validateInsertions } from './transaction.js'
 
 const { Pool } = pg
 export const commitChannel = 'atomic_pouch_commits'
@@ -15,8 +15,9 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
 
    const pool = new Pool({ connectionString: url })
    pool.on('error', error => console.error('PostgreSQL connection error:', error.message))
+   let databaseId
    try {
-      await writeTransaction(pool, async client => {
+      databaseId = await writeTransaction(pool, async client => {
          await client.query(`
             CREATE TABLE IF NOT EXISTS atomic_pouch_schema (
                singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -24,20 +25,34 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
             );
             CREATE TABLE IF NOT EXISTS atomic_pouch_commits (
                sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-               proposal_id text UNIQUE,
+               proposal_id text,
                entries json,
                rejection text,
                CHECK ((entries IS NULL) <> (rejection IS NULL))
             );
          `)
+         await client.query('ALTER TABLE atomic_pouch_schema ADD COLUMN IF NOT EXISTS database_id uuid')
+         await client.query('ALTER TABLE atomic_pouch_commits ADD COLUMN IF NOT EXISTS proposal_hash text')
+         await client.query('ALTER TABLE atomic_pouch_commits ADD COLUMN IF NOT EXISTS proposal_key bytea')
+         await client.query(`
+            UPDATE atomic_pouch_commits SET proposal_key = sha256(convert_to(proposal_id, 'UTF8'))
+            WHERE proposal_id IS NOT NULL AND proposal_key IS NULL
+         `)
+         // Proposal IDs contain row IDs and can exceed PostgreSQL's B-tree entry limit.
+         await client.query('CREATE UNIQUE INDEX IF NOT EXISTS atomic_pouch_proposal_key ON atomic_pouch_commits (proposal_key)')
+         await client.query('ALTER TABLE atomic_pouch_commits DROP CONSTRAINT IF EXISTS atomic_pouch_commits_proposal_id_key')
          await client.query(
-            'INSERT INTO atomic_pouch_schema (version) VALUES ($1) ON CONFLICT DO NOTHING',
-            [schemaVersion],
+            'INSERT INTO atomic_pouch_schema (version, database_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+            [schemaVersion, randomUUID()],
          )
-         const { rows: [{ version }] } = await client.query('SELECT version FROM atomic_pouch_schema')
+         await client.query('UPDATE atomic_pouch_schema SET database_id = $1 WHERE database_id IS NULL', [randomUUID()])
+         const { rows: [{ version, database_id }] } = await client.query(
+            'SELECT version, database_id FROM atomic_pouch_schema',
+         )
          if (Number(version) !== schemaVersion) {
             throw new Error(`Database schema version is ${version}; expected ${schemaVersion}`)
          }
+         return database_id
       })
    } catch (error) {
       await pool.end()
@@ -61,7 +76,7 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
             log('validation_started')
             validateInsertions(schema, await readRows(client), pending)
             log('validated')
-            return publish(client, [...pending.values()], null, log)
+            return publish(client, [...pending.values()], log)
          }, log)
          log('completed', { commitId })
          return { commitId, value }
@@ -75,6 +90,7 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
       database: { close: () => pool.end() },
       schema,
       schemaVersion,
+      databaseId,
       transaction,
       async get(tableName, entityId) {
          const { value } = await transaction(tx => tx.table(tableName).get(entityId))
@@ -86,18 +102,30 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
       },
       async commits() {
          const { rows } = await acceptedCommits(pool)
-         return rows.map(({ sequence, entries }) => ({ commitId: commitIdFor(sequence), entries }))
+         return rows.filter(({ entries }) => entries.length > 0)
+            .map(({ sequence, entries }) => ({ commitId: commitIdFor(sequence), entries }))
       },
       async submit(proposalId, entries) {
+         if (typeof proposalId !== 'string' || !proposalId || !Array.isArray(entries) || !entries.length) {
+            throw new TypeError('Expected a proposal ID and at least one entry')
+         }
+         const proposalKey = createHash('sha256').update(proposalId).digest()
+         const proposalHash = hashProposal(entries)
          const log = transactionLogger('proposal', { proposalId })
          log('received', { rowCount: entries?.length })
          try {
             const decision = await writeTransaction(pool, async client => {
                const { rows: [previous] } = await client.query(
-                  'SELECT sequence, rejection FROM atomic_pouch_commits WHERE proposal_id = $1',
-                  [proposalId],
+                  `SELECT sequence, entries, rejection, proposal_hash FROM atomic_pouch_commits
+                   WHERE proposal_key = $1 AND proposal_id = $2`,
+                  [proposalKey, proposalId],
                )
                if (previous) {
+                  const previousHash = previous.proposal_hash ?? (previous.entries && hashProposal(previous.entries))
+                  if (previousHash && previousHash !== proposalHash) {
+                     log('proposal_payload_conflict')
+                     return { status: 'rejected', reason: 'Proposal ID is already bound to different entries.' }
+                  }
                   log('decision_replayed')
                   return previous.rejection === null
                      ? { status: 'accepted', commitId: commitIdFor(previous.sequence) }
@@ -109,7 +137,12 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
                let pending
                try {
                   const result = await runTransaction(rows, schema, async tx => {
-                     for (const { name, row } of entries) await tx.table(name).insert(row)
+                     for (const entry of entries) {
+                        if (typeof entry?.name !== 'string' || !Object.hasOwn(schema, entry.name)) {
+                           throw new TypeError('Unknown proposal table')
+                        }
+                        await tx.table(entry.name).insert(entry.row)
+                     }
                   })
                   pending = result.pending
                   validateInsertions(schema, rows, pending)
@@ -117,14 +150,15 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
                } catch (error) {
                   if (!(error instanceof ConstraintError || error instanceof TypeError)) throw error
                   await client.query(
-                     'INSERT INTO atomic_pouch_commits (proposal_id, rejection) VALUES ($1, $2)',
-                     [proposalId, error.message],
+                     `INSERT INTO atomic_pouch_commits (proposal_id, proposal_key, rejection, proposal_hash)
+                      VALUES ($1, $2, $3, $4)`,
+                     [proposalId, proposalKey, error.message, proposalHash],
                   )
                   log('rejection_staged', errorFields(error))
                   return { status: 'rejected', reason: error.message }
                }
 
-               const commitId = await publish(client, [...pending.values()], proposalId, log)
+               const commitId = await publish(client, [...pending.values()], log, { proposalId, proposalKey, proposalHash })
                return { status: 'accepted', commitId }
             }, log)
             log(decision.status, { commitId: decision.commitId })
@@ -165,10 +199,16 @@ function errorFields(error) {
    return { errorType: error?.name, errorCode: error?.code }
 }
 
-async function publish(client, entries, proposalId, log) {
+function hashProposal(entries) {
+   const payload = entries.map(entry => entry == null ? null : { name: entry.name, row: entry.row })
+   return createHash('sha256').update(canonicalJson(payload)).digest('hex')
+}
+
+async function publish(client, entries, log, { proposalId = null, proposalKey = null, proposalHash = null } = {}) {
    const { rows: [{ sequence }] } = await client.query(
-      'INSERT INTO atomic_pouch_commits (entries, proposal_id) VALUES ($1, $2) RETURNING sequence',
-      [JSON.stringify(entries), proposalId],
+      `INSERT INTO atomic_pouch_commits (entries, proposal_id, proposal_key, proposal_hash)
+       VALUES ($1, $2, $3, $4) RETURNING sequence`,
+      [JSON.stringify(entries), proposalId, proposalKey, proposalHash],
    )
    const commitId = commitIdFor(sequence)
    log('commit_staged', { commitId, rowCount: entries.length })

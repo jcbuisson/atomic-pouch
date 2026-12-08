@@ -1,5 +1,6 @@
 const commitPrefix = 'commit:'
 const sequencePattern = /^commit:tx-(\d{16})$/
+const legacyVersionPattern = /^version:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}:\d+$/i
 const reservedFields = new Set(['tableName', 'entityId', 'transactionId'])
 
 export function createTransaction(database, schema) {
@@ -68,6 +69,7 @@ export async function runTransaction(rows, schema, callback) {
    const tx = {
       table(name) {
          assertActive()
+         if (typeof name !== 'string') throw new TypeError('Expected a table name string')
          if (!Object.hasOwn(schema, name)) throw new Error(`Unknown table: ${name}`)
          return {
             async get(id) {
@@ -114,6 +116,13 @@ export function rowKey(name, id) {
    return JSON.stringify([name, id])
 }
 
+export function canonicalJson(value) {
+   return JSON.stringify(value, (_key, item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+      return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+   })
+}
+
 function duplicate(name, id) {
    return new ConstraintError(`Row already exists: ${name}/${id}`)
 }
@@ -148,7 +157,7 @@ export async function readSnapshot(database) {
    if (!versionIds.size) return { rows, sequence, incomplete, commits: complete }
    
    const { rows: versions } = await database.allDocs({ keys: [...versionIds], include_docs: true })
-   const byId = new Map(versions.filter(entry => entry.doc && !entry.doc._deleted)
+   const byId = new Map(versions.filter(entry => entry.doc && entry.doc._id === entry.id && !entry.doc._deleted)
       .map(entry => [entry.id, entry.doc]))
 
    for (const commit of commits) {
@@ -159,24 +168,47 @@ export async function readSnapshot(database) {
          continue
       }
       const transactionId = commit._id.slice(commitPrefix.length)
-      if (documents.some(doc => doc.transactionId !== transactionId ||
-          typeof doc.tableName !== 'string' || typeof doc.entityId !== 'string' || !doc.entityId)) continue
+      if (documents.some(doc => doc.transactionId !== transactionId || !matchesVersionId(doc))) continue
       const entries = documents.map(doc => {
          const { _id, _rev, tableName: name, entityId, transactionId, ...fields } = doc
          return { name, row: { _id: entityId, ...fields } }
       })
+      const byRow = new Map(entries.map(entry => [rowKey(entry.name, entry.row._id), entry]))
+      if (byRow.size !== entries.length) continue
       complete.push({ ...commit, entries })
-      for (const { name, row } of entries) rows.set(rowKey(name, row._id), { name, row })
+      for (const [key, entry] of byRow) rows.set(key, entry)
    }
    return { rows, sequence, incomplete, commits: complete }
+}
+
+function matchesVersionId({ _id, tableName, entityId }) {
+   if (typeof tableName !== 'string' || typeof entityId !== 'string' || !entityId) return false
+   if (legacyVersionPattern.test(_id)) return true
+   const separator = _id.lastIndexOf(':')
+   return separator < _id.length - 1 && _id.slice(0, separator + 1) === versionId(tableName, entityId, '')
 }
 
 function normalizeRow(name, table, input) {
    if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new TypeError(`Expected a row for ${name}`)
    }
-   const row = JSON.parse(JSON.stringify(input))
-   if (!row || typeof row !== 'object' || Array.isArray(row) || row._id !== input._id) {
+   const id = Object.hasOwn(input, '_id') ? input._id : undefined
+   rowKey(name, id)
+   const json = JSON.stringify(input, function (key, value) {
+      if (typeof value === 'number' && !Number.isFinite(value)) {
+         throw new TypeError(`Expected a finite number for ${name}.${key}`)
+      }
+      if (typeof value === 'function' || typeof value === 'symbol') {
+         throw new TypeError(`Expected a JSON-serializable value for ${name}.${key}`)
+      }
+      if (value === undefined && Array.isArray(this)) {
+         throw new TypeError(`Array element ${key} in ${name} is missing or undefined`)
+      }
+      return value
+   })
+   if (json === undefined) throw new TypeError('Expected a serializable row')
+   const row = JSON.parse(json)
+   if (!row || typeof row !== 'object' || Array.isArray(row) || !Object.hasOwn(row, '_id') || row._id !== id) {
       throw new TypeError('Expected a serializable row')
    }
    for (const key of Object.keys(row)) {
@@ -184,7 +216,6 @@ function normalizeRow(name, table, input) {
          throw new TypeError(`Reserved field: ${key}`)
       }
    }
-   rowKey(name, row._id)
    for (const [field, definition] of Object.entries(table.fields ?? {})) {
       const value = Object.hasOwn(row, field) ? row[field] : undefined
       if (value == null) {
@@ -192,16 +223,24 @@ function normalizeRow(name, table, input) {
          continue
       }
       const { type } = definition
+      const valueType = Array.isArray(value) ? 'array' : typeof value
       const validType = type === 'date'
          ? typeof value === 'string' && Number.isFinite(Date.parse(value))
          : type === 'integer'
             ? Number.isSafeInteger(value)
-            : type === 'array' ? Array.isArray(value) : !type || typeof value === type
-      if (!validType || (definition.enum && !definition.enum.includes(value))) {
+            : !type || valueType === type
+      if (!validType || !matchesEnum(definition.enum, value)) {
          throw new TypeError(`Invalid value for ${name}.${field}`)
       }
    }
    return row
+}
+
+function matchesEnum(choices, value) {
+   if (!choices) return true
+   if (typeof value !== 'object') return choices.includes(value)
+   const expected = canonicalJson(value)
+   return choices.some(choice => choice !== null && typeof choice === 'object' && canonicalJson(choice) === expected)
 }
 
 export function validateInsertions(schema, committed, pending) {
@@ -214,7 +253,7 @@ export function validateInsertions(schema, committed, pending) {
       const table = schema[name]
       for (const [field, definition] of Object.entries(table.fields ?? {})) {
          const target = definition.linkTo?.table
-         if (target && Object.hasOwn(row, field) && row[field] != null &&
+         if (target != null && Object.hasOwn(row, field) && row[field] != null &&
              !finalRows.has(rowKey(target, row[field]))) {
             throw new ConstraintError(`Missing referenced row for ${name}.${field}: ${row[field]}`)
          }
@@ -227,12 +266,15 @@ export function validateInsertions(schema, committed, pending) {
       ]
       for (const fields of constraints) {
          const seen = new Set()
-         for (const entry of finalRows.values()) {
+         for (const [id, entry] of finalRows) {
             if (entry.name !== name) continue
             const values = fields.map(field => Object.hasOwn(entry.row, field) ? entry.row[field] : undefined)
             if (values.some(value => value == null)) continue
-            const key = JSON.stringify(values)
-            if (seen.has(key)) throw new ConstraintError(`Unique constraint failed: ${name}(${fields.join(', ')})`)
+            const key = canonicalJson(values)
+            // Existing duplicates must not block inserts with unrelated values.
+            if (seen.has(key) && pending.has(id)) {
+               throw new ConstraintError(`Unique constraint failed: ${name}(${fields.join(', ')})`)
+            }
             seen.add(key)
          }
       }

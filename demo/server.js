@@ -13,6 +13,14 @@ const postgres = await openServer({ url, schema, schemaVersion })
 
 const app = express()
 app.disable('x-powered-by')
+app.use('/api/commits', (request, response, next) => {
+   response.set('X-Atomic-Pouch-Database', postgres.databaseId)
+   const expected = request.get('X-Atomic-Pouch-Database')
+   if (expected && expected !== postgres.databaseId) {
+      return response.status(409).json({ error: 'The PostgreSQL database has changed' })
+   }
+   next()
+})
 app.use(express.json())
 
 app.get('/api/status', async (_request, response) => {
@@ -72,7 +80,7 @@ function reconnect() {
 app.post('/api/commits', async (request, response) => {
    const { proposalId, entries } = request.body ?? {}
    if (!Array.isArray(entries) || !entries.length ||
-       entries.some(entry => !entry || !Object.hasOwn(schema, entry.name)) ||
+       entries.some(entry => typeof entry?.name !== 'string' || !Object.hasOwn(schema, entry.name)) ||
        !isProposalId(proposalId, entries[0])) {
       return response.status(400).json({ error: 'Invalid transaction proposal' })
    }
