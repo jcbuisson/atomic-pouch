@@ -3,12 +3,11 @@ atomic-pouch est une librairie qui permet de simplifier la construction d’appl
 en fournissant aux clients une API analogue à celle d'un ORM relationnel.
 Elle garantit des contraintes d'unicité, permet des suppressions en cascades, des jointures efficaces, des transactions atomiques.
 
-Elle utilise CouchDB comme moteur de stockage sur le serveur, et RxDB avec Dexie et IndexedDB sur les clients web.
-Il n'y a qu'une seule base CouchDB pour une application donnée.
+Elle utilise PostgreSQL comme moteur de stockage sur le serveur, et RxDB avec Dexie et IndexedDB sur les clients web.
+Il n'y a qu'une seule base PostgreSQL pour une application donnée.
 Le client et le serveur synchronisent les transactions dans les deux sens.
 
-Chaque document métier dans CouchDB représente une version d'une ligne. L'attribut "tableName" indique le nom de la table.
-Les attributs métier de la table sont directement des attributs de même nom du document.
+Le serveur enregistre les lignes de chaque commit ensemble dans PostgreSQL. Le client stocke les versions de lignes dans RxDB.
 Les exemples de la documentation font référence à un projet de gestion d'écuries, avec les tables:
 - "users": un utilisateur, avec un attribut 'role' ('salesman' ou 'admin')
 - "stables": une écurie, associée à un utilisateur
@@ -20,7 +19,7 @@ atomic-pouch fournit une API JavaScript qui permet les opérations suivantes.
 - de définir les tables manipulées, leurs relations et leurs contraintes
 - de garantir leur cohérence relationnelle
 - de fournir une persistance locale
-- de fournir une synchronisation bidirectionnelle avec la base CouchDB centrale
+- de fournir une synchronisation bidirectionnelle avec la base PostgreSQL centrale
 - de n'accéder qu'aux données auxquelles l'utilisateur est autorisé. En cas de changement d'autorisations, les données locales
 qui ne sont plus autorisées sont supprimées
 - de fournir des fonctions de gestion des conflits
@@ -52,11 +51,7 @@ import { openServer } from 'atomic-pouch/server'
 import { schema } from './schema.js'
 
 const server = await openServer({
-  url: process.env.COUCHDB_DATABASE_URL,
-  auth: {
-    username: process.env.COUCHDB_USER,
-    password: process.env.COUCHDB_PASSWORD,
-  },
+  url: process.env.DATABASE_URL,
   schema,
   schemaVersion: 1,
 })
@@ -66,7 +61,7 @@ Both openers return `{ database, schema, schemaVersion, transaction, get }`.
 Call `database.close()` to release the handle.
 
 The client records the version in `_local/atomic-pouch-schema`, and the server
-records it in `atomic-pouch:schema`. The openers initialize a missing marker and
+records it in the `atomic_pouch_schema` table. The openers initialize a missing marker and
 reject version mismatches. Both handles support `transaction` with `get` and
 `insert`. The remaining access methods and reusable sync API are planned.
 
@@ -201,20 +196,18 @@ commit record and every referenced version are present.
 
 Local commit and server acceptance are two distinct states.
 A locally committed transaction is immediately visible on that device and stays pending until the server records a decision.
-If the server rejects it, Atomic Pouch should remove its effects from the client’s active view as a unit and retain the original changes and rejection reason for recovery.
+If the server rejects it, Atomic Pouch removes its effects from the client’s active view as a unit and retains the original changes and rejection reason for recovery.
 
-A trusted server-side component needs to decide whether a whole transaction is accepted, through a commit endpoint.
-
-1. The client commits locally and submits the transaction with a stable commit ID.
-2. The backend checks permissions and constraints against the current accepted state. It coordinates competing commits so two proposals cannot both claim the same unique key. (?)
-3. For an accepted transaction, the backend stages the row versions in CouchDB and then publishes a commit record. Atomic Pouch exposes the versions together once it has the commit record and all versions that belong in that replica. For a rejected transaction, the backend records the reason under the same commit ID.
+1. The client commits locally and submits the transaction with a stable proposal ID.
+2. The backend serializes validation and publication in PostgreSQL so two proposals cannot claim the same unique key.
+3. PostgreSQL saves all accepted rows together in a single `atomic_pouch_commits` record. Rejections are recorded under the proposal ID, so a retry receives the same decision. The browser imports the accepted rows together into its RxDB snapshot.
 
 That makes sync bidirectional at the application level. Clients send proposals upstream, and the backend sends accepted changes and commit decisions downstream. The backend is the sole publisher of authoritative commits.
 
 
 ## Method
 
-C'est une forme simplifiée de MVCC (Multi-Version Concurrency Control).
+Le stockage RxDB utilise une forme simplifiée de MVCC (Multi-Version Concurrency Control).
 Au lieu de modifier directement les documents existants, on écrit de nouvelles versions associées à une transaction.
 ```
 {
@@ -255,6 +248,16 @@ La couche de lecture ne considère une nouvelle version comme visible que si :
 - La transaction est valide selon les règles de concurrence retenues.
 
 
+## Pouchdb documents
+
+| Document ID | What it contains |
+|---|---|
+| version:\<table\>:\<row-id\>:\<attempt-uuid\> | A locally written row version. It holds the row’s fields plus tableName, entityId (the original row _id), and transactionId. The UUID distinguishes competing write attempts. |
+| commit:tx-0000000000000001 | A local commit marker. Its documents array lists the exact IDs of all row versions in the transaction. The snapshot reader exposes those rows together once every referenced version is present and belongs to that transaction.|
+| commit:remote-… and version:…:remote-… | The browser’s copy of a server-accepted transaction. Sync writes the imported row versions first, then writes a commit marker that references them.|
+| _local/atomic-pouch-schema | The client’s schemaVersion record. Database open checks it against the configured version. You can fetch it by exact ID. Ordinary allDocs() listings omit it. |
+
+
 ## Runnable demo
 
 Install dependencies and start the frontend with Node.js 20.19+ or 22.12+.
@@ -285,22 +288,23 @@ characters of an ID to see up to 30 matching suggestions, or paste the exact
 `_id`. Look up the commit ID returned by **Insert**, then look up any ID in
 that commit's `documents` array to view the corresponding row version.
 
-To enable replication, start the Express API in a second terminal.
+To enable replication, create a PostgreSQL database and start the Express
+API from the project root in a second terminal. The configured database user
+needs permission to create the two Atomic Pouch tables in the database.
 
 ```sh
-COUCHDB_DATABASE_URL=http://127.0.0.1:5984/atomic-pouch-demo \
-COUCHDB_USER=admin COUCHDB_PASSWORD=your-password npm run demo
+createdb atomic_pouch_demo
+DATABASE_URL=postgresql://localhost/atomic_pouch_demo npm run demo
 ```
 
-Vite proxies `/api` to Express on port 3000. Put `PORT` in the root `.env`
-file to set the API port used by Express and the proxy. The CouchDB settings
-can also go in that file.
+You can set `DATABASE_URL` and `PORT` in the root `.env`. Vite proxies
+`/api` to Express on port 3000 by default. Existing CouchDB data requires a
+separate migration.
 
-The browser submits local commits to Express and checks for accepted CouchDB
-commits every three seconds. Inserts made while Express is unavailable stay
-in RxDB and are retried automatically. Express validates each proposal in
-a server transaction. Accepted inserts become visible to other browsers
-connected to the same backend. Rejected inserts are removed from the local
-view, with the original proposal and rejection reason retained in RxDB.
-The demo shares both tables across browsers and is intended for local use.
-
+The browser submits local commits to Express and listens for commit events.
+PostgreSQL sends a notification after a transaction commits, and Express
+forwards it to connected browsers. Each browser catches up when it connects
+or reconnects. Offline inserts stay in RxDB and are retried automatically.
+Rejected inserts leave the active view, with the original proposal and
+rejection reason retained in RxDB. The demo shares both tables across browsers
+and is intended for local use.

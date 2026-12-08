@@ -1,19 +1,15 @@
 import 'dotenv/config'
 import express from 'express'
-import { openServer } from 'atomic-pouch/server'
-import { ConstraintError, readSnapshot, versionId } from '../src/transaction.js'
+import pg from 'pg'
+import { commitChannel, openServer } from 'atomic-pouch/server'
+import { versionId } from '../src/transaction.js'
 import { schema, schemaVersion } from './schema.js'
 
-const url = process.env.COUCHDB_DATABASE_URL
-if (!url) throw new Error('Set COUCHDB_DATABASE_URL to the CouchDB database URL')
-const couchOrigin = new URL(url).origin
-
-const auth = process.env.COUCHDB_USER
-   ? { username: process.env.COUCHDB_USER, password: process.env.COUCHDB_PASSWORD }
-   : undefined
+const url = process.env.DATABASE_URL
+if (!url) throw new Error('Set DATABASE_URL to the PostgreSQL database URL')
+const location = new URL(url).host
 const port = Number(process.env.PORT ?? 3000)
-
-const couch = await openServer({ url, auth, schema, schemaVersion })
+const postgres = await openServer({ url, schema, schemaVersion })
 
 const app = express()
 app.disable('x-powered-by')
@@ -21,19 +17,57 @@ app.use(express.json())
 
 app.get('/api/status', async (_request, response) => {
    try {
-      const info = await couch.database.info()
-      response.json({ name: info.db_name, origin: couchOrigin, schemaVersion: couch.schemaVersion })
+      const { name } = await postgres.info()
+      response.json({ name, location, schemaVersion: postgres.schemaVersion })
    } catch {
-      response.status(503).json({ error: 'CouchDB is unavailable' })
+      response.status(503).json({ error: 'PostgreSQL is unavailable' })
    }
 })
 
 app.get('/api/commits', async (_request, response) => {
-   const { commits } = await readSnapshot(couch.database)
-   response.json(commits.map(({ _id, entries }) => ({ commitId: _id, entries })))
+   response.json(await postgres.commits())
 })
 
-const submissions = new Map()
+const subscribers = new Set()
+
+app.get('/api/events', (_request, response) => {
+   response.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+   })
+   response.flushHeaders()
+   subscribers.add(response)
+   const keepAlive = setInterval(() => response.write(': keep-alive\n\n'), 20000)
+   response.on('close', () => {
+      clearInterval(keepAlive)
+      subscribers.delete(response)
+   })
+})
+
+function announceCommits() {
+   for (const response of subscribers) response.write('event: commits\ndata: changed\n\n')
+}
+
+async function listenForCommits() {
+   const client = new pg.Client({ connectionString: url })
+   client.on('notification', announceCommits)
+   client.on('error', () => { void client.end() })
+   try {
+      await client.connect()
+      await client.query('LISTEN ' + commitChannel)
+      client.once('end', reconnect)
+      announceCommits()
+   } catch (error) {
+      console.error('PostgreSQL notification connection:', error.message)
+      await client.end().catch(() => {})
+      reconnect()
+   }
+}
+
+function reconnect() {
+   setTimeout(listenForCommits, 1000)
+}
 
 app.post('/api/commits', async (request, response) => {
    const { proposalId, entries } = request.body ?? {}
@@ -43,10 +77,7 @@ app.post('/api/commits', async (request, response) => {
       return response.status(400).json({ error: 'Invalid transaction proposal' })
    }
 
-   if (!submissions.has(proposalId)) {
-      submissions.set(proposalId, decide(proposalId, entries).finally(() => submissions.delete(proposalId)))
-   }
-   response.json(await submissions.get(proposalId))
+   response.json(await postgres.submit(proposalId, entries))
 })
 
 function isProposalId(id, { name, row }) {
@@ -57,28 +88,9 @@ function isProposalId(id, { name, row }) {
       id === versionId(name, row._id, attemptId))
 }
 
-async function decide(proposalId, entries) {
-   const decisionId = 'decision:' + proposalId
-   try {
-      const { reason } = await couch.database.get(decisionId)
-      return { status: 'rejected', reason }
-   } catch (error) {
-      if (error.status !== 404) throw error
-   }
-
-   try {
-      const { commitId } = await couch.transaction(async tx => {
-         for (const { name, row } of entries) await tx.table(name).insert(row)
-      }, { proposalId })
-      return { status: 'accepted', commitId }
-   } catch (error) {
-      if (!(error instanceof ConstraintError || error instanceof TypeError)) throw error
-      await couch.database.put({ _id: decisionId, reason: error.message })
-      return { status: 'rejected', reason: error.message }
-   }
-}
-
 const server = app.listen(port, '127.0.0.1')
 server.on('listening', () => {
    console.log(`Atomic Pouch demo API at http://127.0.0.1:${server.address().port}/api/status`)
 })
+
+void listenForCommits()

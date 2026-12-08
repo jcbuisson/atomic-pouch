@@ -3,60 +3,41 @@ const sequencePattern = /^commit:tx-(\d{16})$/
 const reservedFields = new Set(['tableName', 'entityId', 'transactionId'])
 
 export function createTransaction(database, schema) {
-   return async function transaction(callback, { proposalId } = {}) {
-      let snapshot = await readSnapshot(database)
-      const previous = proposalId && snapshot.commits.find(commit => commit.proposalId === proposalId)
-      if (previous) return { commitId: previous._id, value: undefined }
-      const pending = new Map()
-      let active = true
-      const tx = {
-         table(name) {
-            assertActive()
-            if (!Object.hasOwn(schema, name)) throw new Error(`Unknown table: ${name}`)
-            return {
-               async get(id) {
-                  assertActive()
-                  const key = rowKey(name, id)
-                  const row = pending.get(key)?.row ?? snapshot.rows.get(key)?.row
-                  return row ? structuredClone(row) : null
-               },
-               async insert(input) {
-                  assertActive()
-                  const row = normalizeRow(name, schema[name], input)
-                  const key = rowKey(name, row._id)
-                  if (pending.has(key) || snapshot.rows.has(key)) throw duplicate(name, row._id)
-                  pending.set(key, { name, row })
-                  return structuredClone(row)
-               },
-            }
-         },
-      }
-
-      function assertActive() {
-         if (!active) throw new Error('Transaction callback has finished')
-      }
-
-      let value
+   return async function transaction(callback) {
+      const operationId = globalThis.crypto.randomUUID()
+      const log = (event, fields) => console.log('[atomic-pouch] local transaction', { event, operationId, ...fields })
+      log('started')
       try {
-         value = await callback(tx)
-      } finally {
-         active = false
+         return await execute(callback, log)
+      } catch (error) {
+         log('failed', { errorType: error?.name, errorCode: error?.code, status: error?.status })
+         throw error
       }
-      if (!pending.size) return { commitId: null, value }
+   }
+
+   async function execute(callback, log) {
+      const initial = await readSnapshot(database)
+      log('snapshot_loaded', { rowCount: initial.rows.size })
+      const { pending, value } = await runTransaction(initial.rows, schema, callback)
+      log('callback_completed', { rowCount: pending.size })
+      if (!pending.size) {
+         log('completed_read_only')
+         return { commitId: null, value }
+      }
 
       // Each writer competes for the same next commit ID using a create-only put.
       // A losing writer validates against the winner before trying the next ID.
-      snapshot = await readSnapshot(database)
+      let snapshot = await readSnapshot(database)
       for (;;) {
-         const accepted = proposalId && snapshot.commits.find(commit => commit.proposalId === proposalId)
-         if (accepted) return { commitId: accepted._id, value }
          if (snapshot.incomplete) throw new Error('Cannot commit while published row versions are missing')
+         log('validation_started', { sequence: snapshot.sequence })
          validateInsertions(schema, snapshot.rows, pending)
          const sequence = snapshot.sequence + 1
          if (!Number.isSafeInteger(sequence)) throw new Error('Commit sequence exhausted')
          const transactionId = 'tx-' + String(sequence).padStart(16, '0')
          const commitId = commitPrefix + transactionId
          const attemptId = globalThis.crypto.randomUUID()
+         log('validated', { commitId, attemptId, rowCount: pending.size })
          const documents = []
          for (const { name, row } of pending.values()) {
             const { _id: entityId, ...fields } = row
@@ -64,19 +45,60 @@ export function createTransaction(database, schema) {
             await database.put({ ...fields, _id, tableName: name, entityId, transactionId })
             documents.push(_id)
          }
+         const proposalId = documents[0]
+         log('versions_staged', { commitId, attemptId, proposalId, rowCount: documents.length })
 
          try {
-            const marker = { _id: commitId, documents }
-            if (proposalId) marker.proposalId = proposalId
-            await database.put(marker)
+            await database.put({ _id: commitId, documents })
+            log('committed', { commitId, attemptId, proposalId })
             return { commitId, value }
          } catch (error) {
             if (error.status !== 409) throw error
+            log('commit_conflict', { commitId, attemptId, proposalId })
             snapshot = await readSnapshot(database)
             if (snapshot.sequence < sequence) throw error
          }
       }
    }
+}
+
+export async function runTransaction(rows, schema, callback) {
+   const pending = new Map()
+   let active = true
+   const tx = {
+      table(name) {
+         assertActive()
+         if (!Object.hasOwn(schema, name)) throw new Error(`Unknown table: ${name}`)
+         return {
+            async get(id) {
+               assertActive()
+               const key = rowKey(name, id)
+               const row = pending.get(key)?.row ?? rows.get(key)?.row
+               return row ? structuredClone(row) : null
+            },
+            async insert(input) {
+               assertActive()
+               const row = normalizeRow(name, schema[name], input)
+               const key = rowKey(name, row._id)
+               if (pending.has(key) || rows.has(key)) throw duplicate(name, row._id)
+               pending.set(key, { name, row })
+               return structuredClone(row)
+            },
+         }
+      },
+   }
+
+   function assertActive() {
+      if (!active) throw new Error('Transaction callback has finished')
+   }
+
+   let value
+   try {
+      value = await callback(tx)
+   } finally {
+      active = false
+   }
+   return { pending, value }
 }
 
 export function versionId(table, entityId, attemptId) {
@@ -87,7 +109,7 @@ function encodeIdPart(value) {
    return encodeURIComponent(JSON.stringify(value).slice(1, -1))
 }
 
-function rowKey(name, id) {
+export function rowKey(name, id) {
    if (typeof id !== 'string' || id.length === 0) throw new TypeError('Expected a non-empty string _id')
    return JSON.stringify([name, id])
 }
@@ -98,6 +120,10 @@ function duplicate(name, id) {
 
 export class ConstraintError extends Error {}
 
+
+// Starts by scanning 'commit:' records, then fetches only the versions listed in their documents arrays.
+// Staged versions become visible together once their commit record and every referenced version are present
+// A staged version with no commit record referencing it never enters the snapshot
 export async function readSnapshot(database) {
    const { rows: markers } = await database.allDocs({
       startkey: commitPrefix,
@@ -120,6 +146,7 @@ export async function readSnapshot(database) {
       for (const id of doc.documents) versionIds.add(id)
    }
    if (!versionIds.size) return { rows, sequence, incomplete, commits: complete }
+   
    const { rows: versions } = await database.allDocs({ keys: [...versionIds], include_docs: true })
    const byId = new Map(versions.filter(entry => entry.doc && !entry.doc._deleted)
       .map(entry => [entry.id, entry.doc]))
@@ -128,6 +155,7 @@ export async function readSnapshot(database) {
       const documents = commit.documents.map(id => byId.get(id))
       if (documents.some(doc => !doc)) {
          incomplete = true
+         // one referenced version is missing: skips the entire commit
          continue
       }
       const transactionId = commit._id.slice(commitPrefix.length)
@@ -176,7 +204,7 @@ function normalizeRow(name, table, input) {
    return row
 }
 
-function validateInsertions(schema, committed, pending) {
+export function validateInsertions(schema, committed, pending) {
    for (const [key, { name, row }] of pending) {
       if (committed.has(key)) throw duplicate(name, row._id)
    }

@@ -35,7 +35,7 @@
             <p id="local-status" role="status">Opening local database…</p>
          </section>
          <section>
-            <h2>Backend CouchDB</h2>
+            <h2>Backend PostgreSQL</h2>
             <p id="remote-status" role="status">Checking backend connection…</p>
             <p id="sync-status" role="status"></p>
             <p id="sync-rejection" role="status"></p>
@@ -231,7 +231,7 @@
             }
             const status = await response.json()
             if (!response.ok) throw new Error(status.error)
-            const location = status.origin ? `${status.origin}/${status.name}` : status.name
+            const location = status.location ? `${status.location}/${status.name}` : status.name
             remote.textContent = `Open · ${location} · schema v${status.schemaVersion}`
          } catch (error) {
             remote.textContent = `Unavailable · ${error.message}`
