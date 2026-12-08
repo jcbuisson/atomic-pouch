@@ -1,7 +1,8 @@
 import { createRxDatabase } from 'rxdb/plugins/core'
 import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie'
 
-export const clientSchemaId = '_local/atomic-pouch-schema'
+const localPrefix = '_local/'
+export const clientSchemaId = localPrefix + 'atomic-pouch-schema'
 
 const databases = new Map()
 const documentSchema = {
@@ -36,6 +37,7 @@ export async function openRxStorage(name) {
    }
    const { documents } = rxdb
    let closed = false
+   let closing
 
    function assertOpen() {
       if (closed) throw storageError(412, 'Database handle is closed')
@@ -64,12 +66,14 @@ export async function openRxStorage(name) {
          if ('_rev' in document && !Object.hasOwn(document, '_rev')) {
             throw storageError(400, 'Expected the document to have its own _rev when supplied')
          }
-         const { _id: id, _rev, ...body } = document
+         const { _id: id, _rev, ...fields } = document
          assertDocumentId(id)
          if (_rev !== undefined && (typeof _rev !== 'string' || !_rev.length)) {
             throw storageError(400, 'Expected a non-empty revision string')
          }
          try {
+            const body = structuredClone(fields)
+            assertAcyclic(body)
             let doc
             if (_rev === undefined) {
                doc = await documents.insert({ id, body })
@@ -80,7 +84,8 @@ export async function openRxStorage(name) {
             }
             return { ok: true, id, rev: doc.revision }
          } catch (error) {
-            if (error.code === 'CONFLICT') throw storageError(409, 'Document update conflict')
+            if (error?.name === 'DataCloneError') throw storageError(400, 'Document contains values that cannot be stored')
+            if (error?.code === 'CONFLICT') throw storageError(409, 'Document update conflict')
             throw error
          }
       },
@@ -90,6 +95,9 @@ export async function openRxStorage(name) {
             throw storageError(400, 'Expected a document query options object')
          }
          const { keys, startkey, endkey, limit, include_docs } = options
+         if (include_docs !== undefined && typeof include_docs !== 'boolean') {
+            throw storageError(400, 'Expected include_docs to be a boolean')
+         }
          if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
             throw storageError(400, 'Expected limit to be a non-negative safe integer')
          }
@@ -100,9 +108,10 @@ export async function openRxStorage(name) {
             if (startkey !== undefined || endkey !== undefined) {
                throw storageError(400, 'Cannot combine keys with startkey or endkey')
             }
-            const requested = limit === undefined ? keys : keys.slice(0, limit)
+            const requested = keys.slice(0, limit)
             if (!requested.length) return { rows: [] }
-            const found = await documents.findByIds(requested).exec()
+            const visible = requested.filter(key => !key.startsWith(localPrefix))
+            const found = visible.length ? await documents.findByIds(visible).exec() : new Map()
             return { rows: requested.map(key => {
                const doc = found.get(key)
                return doc ? resultRow(doc, include_docs) : { key, error: 'not_found' }
@@ -113,28 +122,43 @@ export async function openRxStorage(name) {
              (endkey !== undefined && typeof endkey !== 'string')) {
             throw storageError(400, 'Expected startkey and endkey to be strings')
          }
-         const id = { $ne: clientSchemaId }
+         const id = {}
          if (startkey !== undefined) id.$gte = startkey
          if (endkey !== undefined) id.$lte = endkey
          const found = await documents.find({
-            selector: { id },
+            selector: {
+               ...(startkey !== undefined || endkey !== undefined ? { id } : {}),
+               // '0' immediately follows '/' in document ID order.
+               $or: [{ id: { $lt: localPrefix } }, { id: { $gte: '_local0' } }],
+            },
             sort: [{ id: 'asc' }],
             ...(limit === undefined ? {} : { limit }),
          }).exec()
          return { rows: found.map(doc => resultRow(doc, include_docs)) }
       },
       async close() {
-         if (closed) return
-         closed = true
-         if (--entry.handles > 0) return
-         entry.closing = rxdb.close().finally(() => databases.delete(name))
-         await entry.closing
+         if (!closed) {
+            closed = true
+            if (--entry.handles === 0) {
+               closing = rxdb.close().finally(() => databases.delete(name))
+               entry.closing = closing
+            }
+         }
+         await closing
       },
    }
 }
 
 function assertDocumentId(id) {
    if (typeof id !== 'string' || !id.length) throw storageError(400, 'Expected a non-empty document ID string')
+}
+
+function assertAcyclic(value, ancestors = new Set()) {
+   if (!value || typeof value !== 'object') return
+   if (ancestors.has(value)) throw storageError(400, 'Document contains a circular reference')
+   ancestors.add(value)
+   Object.values(value).forEach(child => assertAcyclic(child, ancestors))
+   ancestors.delete(value)
 }
 
 async function createStorage(name) {
