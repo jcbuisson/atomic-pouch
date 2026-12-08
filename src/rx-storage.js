@@ -48,12 +48,27 @@ export async function openRxStorage(name) {
       },
       async get(id) {
          assertOpen()
+         assertDocumentId(id)
          const doc = await documents.findOne(id).exec()
          if (!doc) throw storageError(404, 'Document not found')
          return unwrap(doc)
       },
-      async put({ _id: id, _rev, ...body }) {
+      async put(document) {
          assertOpen()
+         if (!document || typeof document !== 'object' || Array.isArray(document)) {
+            throw storageError(400, 'Expected a document object')
+         }
+         if (!Object.hasOwn(document, '_id')) {
+            throw storageError(400, 'Expected the document to have its own _id')
+         }
+         if ('_rev' in document && !Object.hasOwn(document, '_rev')) {
+            throw storageError(400, 'Expected the document to have its own _rev when supplied')
+         }
+         const { _id: id, _rev, ...body } = document
+         assertDocumentId(id)
+         if (_rev !== undefined && (typeof _rev !== 'string' || !_rev.length)) {
+            throw storageError(400, 'Expected a non-empty revision string')
+         }
          try {
             let doc
             if (_rev === undefined) {
@@ -69,8 +84,15 @@ export async function openRxStorage(name) {
             throw error
          }
       },
-      async allDocs({ keys, startkey, endkey, limit, include_docs } = {}) {
+      async allDocs(options = {}) {
          assertOpen()
+         if (!options || typeof options !== 'object' || Array.isArray(options)) {
+            throw storageError(400, 'Expected a document query options object')
+         }
+         const { keys, startkey, endkey, limit, include_docs } = options
+         if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+            throw storageError(400, 'Expected limit to be a non-negative safe integer')
+         }
          if (keys !== undefined) {
             if (!Array.isArray(keys) || keys.findIndex(key => typeof key !== 'string') !== -1) {
                throw storageError(400, 'Expected keys to be an array of strings')
@@ -78,7 +100,7 @@ export async function openRxStorage(name) {
             if (startkey !== undefined || endkey !== undefined) {
                throw storageError(400, 'Cannot combine keys with startkey or endkey')
             }
-            const requested = limit === undefined ? keys : keys.slice(0, Math.max(0, limit))
+            const requested = limit === undefined ? keys : keys.slice(0, limit)
             if (!requested.length) return { rows: [] }
             const found = await documents.findByIds(requested).exec()
             return { rows: requested.map(key => {
@@ -87,6 +109,10 @@ export async function openRxStorage(name) {
             }) }
          }
 
+         if ((startkey !== undefined && typeof startkey !== 'string') ||
+             (endkey !== undefined && typeof endkey !== 'string')) {
+            throw storageError(400, 'Expected startkey and endkey to be strings')
+         }
          const id = { $ne: clientSchemaId }
          if (startkey !== undefined) id.$gte = startkey
          if (endkey !== undefined) id.$lte = endkey
@@ -105,6 +131,10 @@ export async function openRxStorage(name) {
          await entry.closing
       },
    }
+}
+
+function assertDocumentId(id) {
+   if (typeof id !== 'string' || !id.length) throw storageError(400, 'Expected a non-empty document ID string')
 }
 
 async function createStorage(name) {
