@@ -31,7 +31,7 @@
       <h1>Atomic Pouch Demo</h1>
       <div class="connections">
          <section>
-            <h2>Browser RxDB</h2>
+            <h2>Browser IndexedDB</h2>
             <p id="local-status" role="status">Opening local database…</p>
          </section>
          <section>
@@ -46,25 +46,37 @@
          <form id="transaction-form">
             <fieldset disabled>
                <div class="fields">
-                  <label>Table
-                     <select name="table">
-                        <option value="stables">Stables</option>
-                        <option value="horses">Horses</option>
+                  <label>Stable operation
+                     <select name="stableOperation">
+                        <option value="skip">Skip</option>
+                        <option value="get" selected>Get</option>
+                        <option value="insert">Insert</option>
                      </select>
                   </label>
-                  <label>Row ID
-                     <input name="id" required>
+                  <label>Stable ID
+                     <input name="stableId" required>
                   </label>
-                  <label>Name for insert
-                     <input name="name" required>
+                  <label>Stable name
+                     <input name="stableName" required>
                   </label>
-                  <label id="stable-field" hidden>Stable ID for insert
-                     <input name="stableId" disabled required>
+               </div>
+               <div class="fields">
+                  <label>Horse operation
+                     <select name="horseOperation">
+                        <option value="skip">Skip</option>
+                        <option value="get">Get</option>
+                        <option value="insert">Insert</option>
+                     </select>
+                  </label>
+                  <label>Horse ID
+                     <input name="horseId" required>
+                  </label>
+                  <label>Horse name
+                     <input name="horseName" required>
                   </label>
                </div>
                <div class="actions">
-                  <button type="submit" value="get" formnovalidate>Get</button>
-                  <button type="submit" value="insert">Insert</button>
+                  <button type="submit">Run transaction</button>
                </div>
             </fieldset>
          </form>
@@ -74,7 +86,7 @@
          </div>
       </section>
       <section class="documents">
-         <h2>Local RxDB documents</h2>
+         <h2>Local documents</h2>
          <form id="document-form">
             <fieldset disabled>
                <label>Document ID
@@ -102,11 +114,13 @@
       const syncRejection = document.querySelector('#sync-rejection')
       const form = document.querySelector('#transaction-form')
       const controls = form.querySelector('fieldset')
-      const tableInput = form.elements.namedItem('table')
-      const idInput = form.elements.namedItem('id')
-      const nameInput = form.elements.namedItem('name')
-      const stableInput = form.elements.namedItem('stableId')
-      const stableField = document.querySelector('#stable-field')
+      const stableOperation = form.elements.namedItem('stableOperation')
+      const stableId = form.elements.namedItem('stableId')
+      const stableName = form.elements.namedItem('stableName')
+      const horseOperation = form.elements.namedItem('horseOperation')
+      const horseId = form.elements.namedItem('horseId')
+      const horseName = form.elements.namedItem('horseName')
+      const runButton = form.querySelector('button')
       const status = document.querySelector('#transaction-status')
       const result = document.querySelector('#transaction-value')
       const documentForm = document.querySelector('#document-form')
@@ -122,37 +136,50 @@
       let remoteStatusRequest = 0
 
       function updateFields() {
-         const isHorse = tableInput.value === 'horses'
-         stableField.hidden = !isHorse
-         stableInput.disabled = !isHorse
+         const insertingHorse = horseOperation.value === 'insert'
+         if (insertingHorse && stableOperation.value === 'skip') stableOperation.value = 'get'
+         stableOperation.options[0].disabled = insertingHorse
+         stableId.disabled = stableOperation.value === 'skip'
+         stableName.disabled = stableOperation.value !== 'insert'
+         horseId.disabled = horseOperation.value === 'skip'
+         horseName.disabled = !insertingHorse
+         runButton.disabled = stableId.disabled && horseId.disabled
       }
 
-      tableInput.addEventListener('change', updateFields)
+      stableOperation.addEventListener('change', updateFields)
+      horseOperation.addEventListener('change', updateFields)
       updateFields()
 
       form.addEventListener('submit', async event => {
          event.preventDefault()
-         if (controls.disabled || !idInput.reportValidity()) return
+         if (controls.disabled || runButton.disabled || !form.reportValidity()) return
 
-         const method = event.submitter?.value ?? 'get'
-         const tableName = tableInput.value
-         const id = idInput.value
-         const row = { _id: id, name: nameInput.value }
-         if (tableName === 'horses') row.stable_id = stableInput.value
+         const stableAction = stableOperation.value
+         const horseAction = horseOperation.value
+         const stable = { _id: stableId.value, name: stableName.value }
+         const horse = { _id: horseId.value, name: horseName.value, stable_id: stable._id }
 
          controls.disabled = true
          result.hidden = true
          status.textContent = ''
          try {
-            const value = method === 'insert'
-               ? await client.transaction(tx => tx.table(tableName).insert(row))
-               : await client.get(tableName, id)
-            status.textContent = method === 'insert'
-               ? 'Row inserted.'
-               : value === null ? 'Row not found.' : 'Row found.'
-            result.textContent = JSON.stringify(value, null, 2)
+            const transaction = await client.transaction(async tx => {
+               const rows = {}
+               if (stableAction === 'get') rows.stable = await tx.table('stables').get(stable._id)
+               if (stableAction === 'insert') rows.stable = await tx.table('stables').insert(stable)
+               if (horseAction === 'get') rows.horse = await tx.table('horses').get(horse._id)
+               if (horseAction === 'insert') {
+                  if (!rows.stable) throw new Error('Stable not found.')
+                  rows.horse = await tx.table('horses').insert(horse)
+               }
+               return rows
+            })
+            status.textContent = transaction.commitId ? 'Transaction committed.' : 'Read completed.'
+            if (transaction.value.stable === null) status.textContent += ' Stable not found.'
+            if (transaction.value.horse === null) status.textContent += ' Horse not found.'
+            result.textContent = JSON.stringify(transaction, null, 2)
             result.hidden = false
-            if (method === 'insert') void sync()
+            if (transaction.commitId) void sync()
          } catch (error) {
             status.textContent = `Transaction failed. ${error.message}`
          } finally {

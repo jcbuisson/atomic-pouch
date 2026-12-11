@@ -1,46 +1,24 @@
-import { createRxDatabase } from 'rxdb/plugins/core'
-import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie'
+import Dexie from 'dexie'
 
 const localPrefix = '_local/'
 export const clientSchemaId = localPrefix + 'atomic-pouch-schema'
 
-const databases = new Map()
-const documentSchema = {
-   version: 0,
-   type: 'object',
-   primaryKey: 'id',
-   properties: {
-      id: { type: 'string', maxLength: 4096 },
-      body: { type: 'object' },
-   },
-   required: ['id', 'body'],
-}
+export async function openDexieStorage(name) {
+   const database = new Dexie('atomic-pouch-dexie-' + name)
+   database.version(1).stores({ documents: 'id' })
+   await database.open()
 
-export async function openRxStorage(name) {
-   let entry = databases.get(name)
-   if (entry?.closing) {
-      await entry.closing
-      return openRxStorage(name)
-   }
-   if (!entry) {
-      entry = { opening: createStorage(name), handles: 0 }
-      databases.set(name, entry)
-   }
-
-   entry.handles++
-   let rxdb
-   try {
-      rxdb = await entry.opening
-   } catch (error) {
-      if (databases.get(name) === entry) databases.delete(name)
-      throw error
-   }
-   const { documents } = rxdb
-   let closed = false
+   const documents = database.table('documents')
+   const pending = new Set()
    let closing
 
+   function track(operation) {
+      pending.add(operation)
+      return operation.finally(() => pending.delete(operation))
+   }
+
    function assertOpen() {
-      if (closed) throw storageError(412, 'Database handle is closed')
+      if (closing) throw storageError(412, 'Database handle is closed')
    }
 
    return {
@@ -48,13 +26,15 @@ export async function openRxStorage(name) {
          assertOpen()
          return { db_name: name }
       },
+
       async get(id) {
          assertOpen()
          assertDocumentId(id)
-         const doc = await documents.findOne(id).exec()
+         const doc = await track(documents.get(id))
          if (!doc) throw storageError(404, 'Document not found')
          return unwrap(doc)
       },
+
       async put(document) {
          assertOpen()
          if (!document || typeof document !== 'object' || Array.isArray(document)) {
@@ -74,21 +54,25 @@ export async function openRxStorage(name) {
          try {
             const body = structuredClone(fields)
             assertAcyclic(body)
-            let doc
+            const revision = globalThis.crypto.randomUUID()
+            const record = { id, revision, body }
             if (_rev === undefined) {
-               doc = await documents.insert({ id, body })
+               await track(documents.add(record))
             } else {
-               const current = await documents.findOne(id).exec()
-               if (!current || current.revision !== _rev) throw storageError(409, 'Document update conflict')
-               doc = await current.patch({ body })
+               await track(database.transaction('rw', documents, async () => {
+                  const current = await documents.get(id)
+                  if (!current || current.revision !== _rev) throw storageError(409, 'Document update conflict')
+                  await documents.put(record)
+               }))
             }
-            return { ok: true, id, rev: doc.revision }
+            return { ok: true, id, rev: revision }
          } catch (error) {
             if (error?.name === 'DataCloneError') throw storageError(400, 'Document contains values that cannot be stored')
-            if (error?.code === 'CONFLICT') throw storageError(409, 'Document update conflict')
+            if (error?.name === 'ConstraintError') throw storageError(409, 'Document update conflict')
             throw error
          }
       },
+
       async allDocs(options = {}) {
          assertOpen()
          if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -111,9 +95,10 @@ export async function openRxStorage(name) {
             const requested = keys.slice(0, limit)
             if (!requested.length) return { rows: [] }
             const visible = requested.filter(key => !key.startsWith(localPrefix))
-            const found = visible.length ? await documents.findByIds(visible).exec() : new Map()
+            const found = visible.length ? await track(documents.bulkGet(visible)) : []
+            const byId = new Map(found.filter(Boolean).map(doc => [doc.id, doc]))
             return { rows: requested.map(key => {
-               const doc = found.get(key)
+               const doc = byId.get(key)
                return doc ? resultRow(doc, include_docs) : { key, error: 'not_found' }
             }) }
          }
@@ -122,29 +107,21 @@ export async function openRxStorage(name) {
              (endkey !== undefined && typeof endkey !== 'string')) {
             throw storageError(400, 'Expected startkey and endkey to be strings')
          }
-         const id = {}
-         if (startkey !== undefined) id.$gte = startkey
-         if (endkey !== undefined) id.$lte = endkey
-         const found = await documents.find({
-            selector: {
-               ...(startkey !== undefined || endkey !== undefined ? { id } : {}),
-               // '0' immediately follows '/' in document ID order.
-               $or: [{ id: { $lt: localPrefix } }, { id: { $gte: '_local0' } }],
-            },
-            sort: [{ id: 'asc' }],
-            ...(limit === undefined ? {} : { limit }),
-         }).exec()
+         if (limit === 0 || (startkey !== undefined && endkey !== undefined && startkey > endkey)) {
+            return { rows: [] }
+         }
+         const query = startkey === undefined && endkey === undefined
+            ? documents.orderBy('id')
+            : documents.where('id').between(startkey ?? Dexie.minKey, endkey ?? Dexie.maxKey, true, true)
+         query.filter(doc => !doc.id.startsWith(localPrefix))
+         if (limit !== undefined) query.limit(limit)
+         const found = await track(query.toArray())
          return { rows: found.map(doc => resultRow(doc, include_docs)) }
       },
-      async close() {
-         if (!closed) {
-            closed = true
-            if (--entry.handles === 0) {
-               closing = rxdb.close().finally(() => databases.delete(name))
-               entry.closing = closing
-            }
-         }
-         await closing
+
+      close() {
+         closing ??= Promise.allSettled(pending).then(() => database.close())
+         return closing
       },
    }
 }
@@ -161,22 +138,8 @@ function assertAcyclic(value, ancestors = new Set()) {
    ancestors.delete(value)
 }
 
-async function createStorage(name) {
-   const bytes = new TextEncoder().encode(JSON.stringify(name))
-   const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))
-   const key = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('')
-   const rxdb = await createRxDatabase({ name: 'atomic-pouch-' + key, storage: getRxStorageDexie() })
-   try {
-      await rxdb.addCollections({ documents: { schema: documentSchema } })
-      return rxdb
-   } catch (error) {
-      await rxdb.close().catch(() => {})
-      throw error
-   }
-}
-
 function unwrap(doc) {
-   return { ...doc.toMutableJSON().body, _id: doc.id, _rev: doc.revision }
+   return { ...doc.body, _id: doc.id, _rev: doc.revision }
 }
 
 function resultRow(doc, includeDoc) {

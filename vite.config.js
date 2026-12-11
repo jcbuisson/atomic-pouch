@@ -14,6 +14,7 @@ export default defineConfig({
       ],
    },
    server: {
+      open: true,
       proxy: {
          '/api': 'http://127.0.0.1:' + (process.env.PORT ?? 3000),
       },

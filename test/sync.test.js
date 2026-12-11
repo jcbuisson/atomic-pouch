@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
+import { createSync } from 'atomic-pouch/sync'
 import { startSync } from '../demo/sync.js'
 import { createTransaction, readSnapshot, versionId } from '../src/transaction.js'
 
@@ -73,6 +74,35 @@ function insert(transaction, row) {
 function get(transaction, id) {
    return transaction(tx => tx.table('items').get(id)).then(result => result.value)
 }
+
+test('the exported sync engine works with an injected transport and no browser APIs', async () => {
+   const database = storage()
+   const transaction = createTransaction(database, schema)
+   const local = await insert(transaction, { _id: 'local' })
+   const entry = committed('local')
+   let history = []
+   let synced = false
+   const run = createSync(database, {
+      async fetchHistory(expectedId) {
+         assert.equal(expectedId, history.length ? firstDatabase : undefined)
+         return { databaseId: firstDatabase, commits: history }
+      },
+      async submitProposal(expectedId, proposal) {
+         assert.equal(expectedId, firstDatabase)
+         assert.deepEqual(proposal.entries, entry.entries)
+         assert.equal(proposal.proposalId, (await database.get(local.commitId)).documents[0])
+         history = [entry]
+         return { databaseId: firstDatabase, decision: { status: 'accepted', commitId: entry.commitId } }
+      },
+      onSynced() { synced = true },
+      onRetry(error) { assert.fail(error.message) },
+   })
+
+   await run()
+   assert.equal(synced, true)
+   assert.equal((await database.get(local.commitId)).decision.status, 'accepted')
+   assert.deepEqual(await get(transaction, 'local'), { _id: 'local' })
+})
 
 test('records terminal failures and keeps submitting later transactions', async t => {
    const database = storage()

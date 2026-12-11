@@ -92,6 +92,7 @@ export async function openServer({ url, schema, schemaVersion = 1 }) {
       schemaVersion,
       databaseId,
       transaction,
+      
       async get(tableName, entityId) {
          const { value } = await transaction(tx => tx.table(tableName).get(entityId))
          return value
