@@ -229,7 +229,7 @@ callbacks let the caller report progress. The demo supplies the HTTP transport
 and triggers sync from browser events.
 
 
-## Method
+## Detailed example
 
 This example inserts a stable and a horse in the same browser transaction.
 The horse references the stable created in that transaction. Assume the
@@ -328,16 +328,16 @@ FROM atomic_pouch_commits
 WHERE sequence = 3;
 ```
 
-The POST returns `{"status":"accepted","commitId":"commit:pg-3"}`. The
-browser also fetches the accepted history from `GET /api/commits`, where
-the record appears as an object with `commitId: 'commit:pg-3'` and the
-same two `entries`. PostgreSQL stores the sequence and the JSON array in
+The POST returns `{"status":"accepted","commitId":"commit:pg-3"}`.
+PostgreSQL stores the sequence and the JSON array in
 the commit log. The demo schema's `stables` and `horses` are logical tables
 represented by entries in that log.
 
 ### 4. The browser imports the accepted commit
 
-The browser stores both imported versions, then publishes
+The browser fetches the accepted history from `GET /api/commits`. It finds
+the record with `commitId: 'commit:pg-3'` and the same two `entries`.
+It stores both imported versions, then publishes
 `commit:remote-pg-3` as their commit marker.
 
 ```js
@@ -393,6 +393,9 @@ commit records only the three imported documents for it. In the demo's
 to see the original proposal's decision or `commit:remote-pg-3` to see the
 imported version IDs.
 
+
+## Initialization metadata
+
 Initialization metadata is recorded once per database. For schema version
 `1` and an illustrative server database ID of
 `00000000-0000-4000-8000-000000000001`, PostgreSQL's `atomic_pouch_schema`
@@ -419,17 +422,6 @@ If PostgreSQL rejects the proposal during validation, it records a row with
 existing local marker, keeps the two staged versions, and removes both
 rows from the active view. There are no imported documents for the rejected
 proposal.
-
-## Local documents
-
-| Document ID | What it contains |
-|---|---|
-| version:\<table\>:\<row-id\>:\<attempt-uuid\> | A locally written row version. It holds the row’s fields plus tableName, entityId (the original row _id), and transactionId. The UUID distinguishes competing write attempts. |
-| commit:tx-0000000000000001 | A local commit marker. Its documents array lists the exact IDs of all row versions in the transaction. The snapshot reader exposes those rows together once every referenced version is present and belongs to that transaction.|
-| `commit:remote-pg-<sequence>` | The browser’s commit marker for a PostgreSQL commit. For example, server commit `commit:pg-42` becomes `commit:remote-pg-42`. Its `documents` array lists the imported row version IDs. Sync writes the marker after storing those versions. |
-| `version:<table>:<row-id>:remote-pg-<sequence>` | One row imported from that PostgreSQL commit. For example, `version:horses:horse-7:remote-pg-42` holds the fields of horse `horse-7`, along with `tableName: 'horses'`, `entityId: 'horse-7'`, and `transactionId: 'remote-pg-42'`. |
-| `_local/atomic-pouch-sync` | Records the server database ID for this local database. |
-| _local/atomic-pouch-schema | The client’s schemaVersion record. Database open checks it against the configured version. You can fetch it by exact ID. Ordinary allDocs() listings omit it. |
 
 
 ## Runnable demo
