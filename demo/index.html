@@ -150,6 +150,23 @@
       horseOperation.addEventListener('change', updateFields)
       updateFields()
 
+      async function runTransaction(stableAction, stable, horseAction, horse) {
+         return client.transaction(async tx => {
+            const rows = {}
+
+            if (stableAction === 'get') rows.stable = await tx.table('stables').get(stable._id)
+            if (stableAction === 'insert') rows.stable = await tx.table('stables').insert(stable)
+
+            if (horseAction === 'get') rows.horse = await tx.table('horses').get(horse._id)
+            if (horseAction === 'insert') {
+               if (!rows.stable) throw new Error('Stable not found.')
+               rows.horse = await tx.table('horses').insert(horse)
+            }
+
+            return rows
+         })
+      }
+
       form.addEventListener('submit', async event => {
          event.preventDefault()
          if (controls.disabled || runButton.disabled || !form.reportValidity()) return
@@ -163,17 +180,7 @@
          result.hidden = true
          status.textContent = ''
          try {
-            const transaction = await client.transaction(async tx => {
-               const rows = {}
-               if (stableAction === 'get') rows.stable = await tx.table('stables').get(stable._id)
-               if (stableAction === 'insert') rows.stable = await tx.table('stables').insert(stable)
-               if (horseAction === 'get') rows.horse = await tx.table('horses').get(horse._id)
-               if (horseAction === 'insert') {
-                  if (!rows.stable) throw new Error('Stable not found.')
-                  rows.horse = await tx.table('horses').insert(horse)
-               }
-               return rows
-            })
+            const transaction = await runTransaction(stableAction, stable, horseAction, horse)
             status.textContent = transaction.commitId ? 'Transaction committed.' : 'Read completed.'
             if (transaction.value.stable === null) status.textContent += ' Stable not found.'
             if (transaction.value.horse === null) status.textContent += ' Horse not found.'

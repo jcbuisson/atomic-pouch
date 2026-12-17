@@ -1,20 +1,14 @@
 # ATOMIC-SYNC
 
 atomic-pouch est une librairie qui permet de simplifier la construction d’applications local-first avec base de données centralisée,
-en fournissant aux clients une API analogue à celle d'un ORM relationnel.
+en fournissant aux clients une API analogue à celle d'un ORM relationnel et transactionnel.
 Elle permet de lire et d’insérer des lignes dans des transactions atomiques, avec validation des contraintes d’unicité et des références entre tables.
 
-Elle utilise PostgreSQL comme moteur de stockage sur le serveur, et Dexie sur IndexedDB sur les clients web.
+Elle utilise PostgreSQL comme moteur de stockage sur le serveur, et Dexie / IndexedDB sur les clients web.
 Il n'y a qu'une seule base PostgreSQL pour une application donnée.
 Le client et le serveur synchronisent les transactions dans les deux sens.
 
 Le serveur enregistre les lignes de chaque commit ensemble dans PostgreSQL. Le client stocke les versions de lignes dans IndexedDB.
-Les exemples de la documentation font référence à un projet de gestion d'écuries, avec les tables:
-- "users": un utilisateur, avec un attribut 'role' ('salesman' ou 'admin')
-- "stables": une écurie, associée à un utilisateur
-- "horses": un cheval, associé à une écurie
-- "examinations": une visite d'écurie à une certaine date
-- "horseExamination": l'examen d'un cheval lors d'une visite
 
 atomic-pouch fournit une API JavaScript qui permet les opérations suivantes.
 - de définir les tables manipulées, leurs relations et leurs contraintes
@@ -24,7 +18,21 @@ atomic-pouch fournit une API JavaScript qui permet les opérations suivantes.
 - de conserver les propositions rejetées et leurs motifs pour permettre leur récupération
 
 Le filtrage par permissions, les requêtes avec jointures et les suppressions en cascade ne sont pas implémentés.
-Atomic Pouch utilise une forme simplifiée de MVCC (Multi-Version Concurrency Control), avec des documents versionnés et des commits atomiques.
+Atomic Pouch utilise une forme simplifiée de MVCC (Multi-Version Concurrency Control).
+
+Les exemples de la documentation font référence à un projet de gestion d'écuries, avec les tables:
+- "users": un utilisateur, avec un attribut 'role' ('salesman' ou 'admin')
+- "stables": une écurie, associée à un utilisateur
+- "horses": un cheval, associé à une écurie
+- "examinations": une visite d'écurie à une certaine date
+- "horseExamination": l'examen d'un cheval lors d'une visite
+
+
+JCB
+- Plugin ExpressX : le backend surveille CouchDB '_changes' et envoie des événements aux clients concernés
+- Conserver uniquement les commits des 30 derniers jours.
+- Obliger les clients trop anciens à télécharger un nouveau snapshot, en préservant leurs transactions locales en attente.
+- attention : les tables métier ne doivent pas être modifiées directement, les utiliser en lecture seule
 
 
 # Schema definition
@@ -54,7 +62,7 @@ const server = await openServer({
 
 Both openers return `{ database, schema, schemaVersion, transaction, get }`.
 Call `database.close()` to release the handle. The server handle also exposes
-`databaseId`, `info()`, `commits()`, and `submit(proposalId, entries)` for
+`databaseId`, `info()`, `snapshot()`, `commits(since)`, and `submit(proposalId, entries)` for
 building a sync transport.
 
 The client records the version in `_local/atomic-pouch-schema`, and the server
@@ -63,8 +71,32 @@ reject version mismatches. Both handles support `transaction` with `get` and
 `insert`.
 
 The Dexie adapter opens a persistent IndexedDB database for the supplied client
-name. A new database starts empty, and sync can populate it from PostgreSQL’s
-accepted commit history.
+name. The demo initializes an empty client from a PostgreSQL snapshot.
+
+## Business tables and snapshots
+
+On first open, the server creates one table per schema definition in the
+current PostgreSQL schema, for example `stables` and `horses`. Use a dedicated
+schema with those names available.
+
+Declared fields use SQL columns. Dates retain their original text, and
+structured values use JSON. The `_extra` JSON column preserves undeclared
+fields and distinguishes explicit nulls from omitted values. The server
+validates references and uniqueness. Write through `transaction()` or
+`submit()` so business rows and the journal are committed together.
+Direct SQL writes bypass synchronization.
+
+`server.snapshot()` reads all tables and the journal watermark in one SQL
+statement. It returns `{ databaseId, sequence, entries }`, where `sequence`
+is a decimal string to preserve bigint precision. The demo exposes this
+through `GET /api/snapshot`. Dexie installs the rows, a single marker for
+a nonempty snapshot, and the cursor atomically. It then requests
+`GET /api/commits?since=…` to catch concurrent writes. Later syncs resume
+after the last successfully imported sequence. Clients with pending offline
+commits before their first sync reconcile the full history once. The journal is retained.
+
+Set `ATOMIC_POUCH_TEST_URL` to a PostgreSQL database URL when running
+`npm test` to include integration tests in a temporary schema.
 
 Examples of schema definitions follow.
 
@@ -151,6 +183,8 @@ constraints. Missing or null values are skipped for uniqueness checks.
 
 # Access API
 
+## Standalone calls
+
 Use `db.get(tableName, entityId)` for a standalone read on either a client or
 a server handle. Pass the schema's table name and the row's original `_id`.
 The method returns the row directly, or `null` if it is absent from the
@@ -159,6 +193,8 @@ current snapshot.
 ```js
 const horse = await client.get('horses', 'horse-42')
 ```
+
+## Transactions
 
 Use `db.transaction(async tx => …)` to read and insert rows in one
 transaction. The following methods are available on `tx.table(name)`.
@@ -198,8 +234,6 @@ marker and revalidate after a conflict. Staged versions become visible together
 once their commit marker and every valid referenced version are present.
 The backend serializes write validation and publication in PostgreSQL.
 
-## Local commit and server acceptance
-
 Local commit and server acceptance are two distinct states.
 A locally committed transaction is immediately visible on that device and stays
 pending until the client records a sync decision. A recorded rejection removes
@@ -207,17 +241,22 @@ the transaction’s effects from the active view as a unit and retains the origi
 changes and reason. A recorded acceptance switches the active view to the
 imported server commit.
 
-1. The client commits locally and submits the transaction with a stable proposal ID.
+1. The client commits locally and submits the transaction to the backend with a stable proposal ID.
 2. The backend serializes validation and publication in PostgreSQL so two proposals cannot claim the same unique key.
 3. PostgreSQL saves all accepted rows together in a single `atomic_pouch_commits` record. Rejections are recorded under the proposal ID, so a retry receives the same decision. The browser imports the accepted rows together into its IndexedDB snapshot.
 
 That makes sync bidirectional at the application level. Clients send proposals upstream, and the backend sends accepted changes and commit decisions downstream. The backend is the sole publisher of authoritative commits.
 
 Applications can import `createSync` from `atomic-pouch/sync` and pass their
-client's `database` plus two transport functions.
+client's `database` plus transport functions.
 
-- `fetchHistory(expectedId)` returns `{ databaseId, commits }`. Each commit
-  has a `commitId` and `entries`. The first call has no expected database ID.
+- Optional `fetchSnapshot()` returns the result of `server.snapshot()` and
+  enables incremental synchronization on Dexie. If omitted, every
+  synchronization downloads the server’s entire commit history, including
+  previously synchronized commits.
+- `fetchHistory(expectedId, since)` returns `{ databaseId, commits }`. Each commit
+  has a `commitId` and `entries`. Return `server.commits(since)` in
+  sequence order. Both arguments can be undefined on initial contact.
 - `submitProposal(expectedId, { proposalId, entries })` returns
   `{ databaseId, decision }`. A decision has `status: 'accepted'` with a
   `commitId`, or `status: 'rejected'` with a `reason`.
@@ -412,7 +451,8 @@ the local database and first binds it to the server.
 {
   _id: '_local/atomic-pouch-sync',
   _rev: '<sync metadata revision>',
-  databaseId: '00000000-0000-4000-8000-000000000001'
+  databaseId: '00000000-0000-4000-8000-000000000001',
+  lastSequence: '3'
 }
 ```
 

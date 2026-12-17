@@ -8,6 +8,7 @@ function log(event, fields) {
 }
 
 export function createSync(database, {
+   fetchSnapshot,
    fetchHistory,
    submitProposal,
    onRejection = () => {},
@@ -19,6 +20,7 @@ export function createSync(database, {
    let retry
 
    async function sync() {
+      // Combine overlapping sync requests into one more pass after this one finishes.
       if (running) {
          requested = true
          return
@@ -26,63 +28,25 @@ export function createSync(database, {
       clearTimeout(retry)
       running = true
       try {
-         const { commits, incomplete } = await readSnapshot(database)
-         const { databaseId, commits: initialHistory } = await requestHistory(fetchHistory)
+         const { incremental, commits, incomplete, binding } = await loadSyncState()
+         // After a snapshot, fetch commits made since its sequence, including writes
+         // made during the download. An undefined sequence requests the full history.
+         const since = binding?.lastSequence
+         const { databaseId, commits: initialHistory } = await requestHistory(fetchHistory, binding?.databaseId, since)
          let accepted = initialHistory
-         await bindDatabase(database, databaseId, accepted)
-         for (const commit of commits) {
-            if (!commit._id.startsWith(remotePrefix)) continue
-            const serverCommit = accepted.get('commit:' + commit._id.slice(remotePrefix.length))
-            if (canonicalJson(commit.entries) !== canonicalJson(serverCommit?.entries)) {
-               throw new DatabaseChangedError()
-            }
-         }
-         const approvals = []
-         let submissionError
-         for (const commit of commits) {
-            if (!/^commit:tx-[0-9]{16}$/.test(commit._id)) continue
-            const proposalId = commit.documents[0]
-            const context = { proposalId, localCommitId: commit._id }
-            log('proposal_submitting', { ...context, rowCount: commit.entries.length })
-            let decision
-            try {
-               const result = await submitProposal(databaseId, { proposalId, entries: commit.entries })
-               verifyDatabaseId(result.databaseId, databaseId)
-               decision = result.decision
-            } catch (error) {
-               if (error instanceof DatabaseChangedError) throw error
-               submissionError = error
-               break
-            }
-            const rejected = decision?.status === 'rejected' &&
-               typeof decision.reason === 'string' && decision.reason.trim() !== ''
-            const approved = decision?.status === 'accepted' &&
-               typeof decision.commitId === 'string' && decision.commitId.trim() !== ''
-            if (!rejected && !approved) {
-               submissionError = new Error('Server returned an invalid proposal decision.')
-               break
-            }
-            log('proposal_decided', { ...context, status: decision.status, commitId: decision.commitId })
-            if (rejected) {
-               const stored = await storeDecision(database, commit, decision)
-               log(stored ? 'decision_stored' : 'decision_already_stored', { ...context, status: decision.status })
-               if (stored) onRejection(commit._id, decision.reason)
-            } else {
-               approvals.push([commit, decision])
-            }
-         }
+         await bindDatabase(database, databaseId)
+         verifyImportedCommits(commits, accepted, since)
+         const { approvals, submissionError } = await submitProposals(databaseId, commits)
 
+         // The first history request predates our submissions. Fetch again if a new
+         // approval is missing, picking up concurrent commits in the same pass.
          if (!submissionError && approvals.some(([, decision]) => !accepted.has(decision.commitId))) {
-            const latest = await requestHistory(fetchHistory, databaseId)
-            for (const [id, commit] of accepted) {
-               if (canonicalJson(commit.entries) !== canonicalJson(latest.commits.get(id)?.entries)) {
-                  throw new DatabaseChangedError()
-               }
-            }
-            accepted = latest.commits
+            accepted = await refreshHistory(databaseId, since, accepted)
          }
          for (const commit of accepted.values()) await importCommit(database, commit)
 
+         // readSnapshot skips local markers with a decision. Record approval only
+         // after importing and verifying the server copy so the rows stay visible.
          for (const [marker, decision] of approvals) {
             const context = { localCommitId: marker._id, proposalId: marker.documents[0], status: decision.status }
             const serverCommit = accepted.get(decision.commitId)
@@ -100,6 +64,18 @@ export function createSync(database, {
          if (incomplete && (await readSnapshot(database)).incomplete) {
             throw new Error('Published row versions are still missing from the browser database.')
          }
+         // Advance the cursor last so a failed pass can replay the same commits.
+         if (incremental && accepted.size) {
+            let last = 0n
+            for (const id of accepted.keys()) {
+               const sequence = BigInt(id.slice('commit:pg-'.length))
+               if (sequence > last) last = sequence
+            }
+            const current = await database.get(bindingId)
+            if (BigInt(current.lastSequence ?? 0) < last) {
+               await database.put({ ...current, lastSequence: String(last) })
+            }
+         }
          onSynced()
       } catch (error) {
          const delayMs = 3000
@@ -115,14 +91,100 @@ export function createSync(database, {
       }
    }
 
+   async function loadSyncState() {
+      // readSnapshot reads local commits, including pending offline writes.
+      // Only an empty, unbound client can start from a server snapshot.
+      const incremental = Boolean(fetchSnapshot && database.installSnapshot)
+      let { commits, incomplete } = await readSnapshot(database)
+      let binding = incremental && await getIfPresent(database, bindingId)
+      if (incremental && !binding && !commits.length && !incomplete) {
+         const snapshot = await fetchSnapshot()
+         const installed = await installSnapshot(database, snapshot)
+         binding = await getIfPresent(database, bindingId)
+         // Another writer may have populated the database while the snapshot was in flight.
+         if (!installed) ({ commits, incomplete } = await readSnapshot(database))
+      }
+      return { incremental, commits, incomplete, binding }
+   }
+
+   async function submitProposals(databaseId, commits) {
+      // Only commit:tx- markers represent local proposals. Keep the same proposal ID
+      // across retries so the server can recognize a repeated submission.
+      const approvals = []
+      let submissionError
+      for (const commit of commits) {
+         if (!/^commit:tx-[0-9]{16}$/.test(commit._id)) continue
+         const proposalId = commit.documents[0]
+         const context = { proposalId, localCommitId: commit._id }
+         log('proposal_submitting', { ...context, rowCount: commit.entries.length })
+         let decision
+         try {
+            const result = await submitProposal(databaseId, { proposalId, entries: commit.entries })
+            verifyDatabaseId(result.databaseId, databaseId)
+            decision = result.decision
+         } catch (error) {
+            if (error instanceof DatabaseChangedError) throw error
+            submissionError = error
+            break
+         }
+         const rejected = decision?.status === 'rejected' &&
+            typeof decision.reason === 'string' && decision.reason.trim() !== ''
+         const approved = decision?.status === 'accepted' &&
+            typeof decision.commitId === 'string' && decision.commitId.trim() !== ''
+         if (!rejected && !approved) {
+            submissionError = new Error('Server returned an invalid proposal decision.')
+            break
+         }
+         log('proposal_decided', { ...context, status: decision.status, commitId: decision.commitId })
+         if (rejected) {
+            const stored = await storeDecision(database, commit, decision)
+            log(stored ? 'decision_stored' : 'decision_already_stored', { ...context, status: decision.status })
+            if (stored) onRejection(commit._id, decision.reason)
+         } else {
+            approvals.push([commit, decision])
+         }
+      }
+      return { approvals, submissionError }
+   }
+
+   async function refreshHistory(databaseId, since, accepted) {
+      const latest = await requestHistory(fetchHistory, databaseId, since)
+
+      for (const [id, commit] of accepted) {
+         if (canonicalJson(commit.entries) !== canonicalJson(latest.commits.get(id)?.entries)) {
+            throw new DatabaseChangedError()
+         }
+      }
+
+      return latest.commits
+   }
+
    return sync
+}
+
+function verifyImportedCommits(commits, accepted, since) {
+   for (const commit of commits) {
+      if (!commit._id.startsWith(remotePrefix)) continue
+
+      // Earlier commits are outside an incremental response.
+      if (since !== undefined && (
+         commit._id.startsWith('commit:remote-snapshot-') ||
+         BigInt(commit._id.slice('commit:remote-pg-'.length)) <= BigInt(since)
+      )) continue
+
+      const serverCommit = accepted.get('commit:' + commit._id.slice(remotePrefix.length))
+      if (canonicalJson(commit.entries) !== canonicalJson(serverCommit?.entries)) {
+         throw new DatabaseChangedError()
+      }
+   }
 }
 
 // Fetches the server’s accepted commits through the supplied fetchHistory function.
 // It checks the server’s database ID, validates the commit and row IDs, and rejects duplicate commit IDs or duplicate rows within a commit.
 // It returns the database ID and a Map keyed by commit ID.
-async function requestHistory(fetchHistory, expectedId) {
-   const { databaseId, commits: body } = await fetchHistory(expectedId)
+async function requestHistory(fetchHistory, expectedId, since) {
+   const { databaseId, commits: body } = await fetchHistory(expectedId, since)
+   let previous = BigInt(since ?? 0)
    verifyDatabaseId(databaseId, expectedId)
    const invalidHistory = () => new Error('Server returned an invalid commit history.')
    if (!Array.isArray(body)) throw invalidHistory()
@@ -132,18 +194,41 @@ async function requestHistory(fetchHistory, expectedId) {
           commits.has(commit.commitId) || !Array.isArray(commit.entries) || !commit.entries.length) {
          throw invalidHistory()
       }
-      const rows = new Set()
-      for (const entry of commit.entries) {
-         const row = entry?.row
-         if (typeof entry?.name !== 'string' || !row || typeof row !== 'object' || Array.isArray(row) ||
-             typeof row._id !== 'string' || !row._id) throw invalidHistory()
-         const key = rowKey(entry.name, row._id)
-         if (rows.has(key)) throw invalidHistory()
-         rows.add(key)
-      }
+      const sequence = BigInt(commit.commitId.slice('commit:pg-'.length))
+      if (sequence <= previous && since !== undefined) throw invalidHistory()
+      previous = sequence
+      validateEntries(commit.entries)
       commits.set(commit.commitId, commit)
    }
    return { databaseId, commits }
+}
+
+function validateEntries(entries) {
+   const rows = new Set()
+   for (const entry of entries) {
+      const row = entry?.row
+      if (typeof entry?.name !== 'string' || !row || typeof row !== 'object' || Array.isArray(row) ||
+          typeof row._id !== 'string' || !row._id) throw new Error('Server returned an invalid commit history.')
+      const key = rowKey(entry.name, row._id)
+      if (rows.has(key)) throw new Error('Server returned an invalid commit history.')
+      rows.add(key)
+   }
+}
+
+async function installSnapshot(database, { databaseId, sequence, entries }) {
+   verifyDatabaseId(databaseId)
+   if (typeof sequence !== 'string' || !/^(0|[1-9]\d*)$/.test(sequence) || !Array.isArray(entries)) {
+      throw new Error('Server returned an invalid snapshot.')
+   }
+   validateEntries(entries)
+   // Group the snapshot rows under one synthetic commit so readSnapshot can
+   // read them the same way it reads rows from individual server commits.
+   const versions = remoteVersions({ commitId: 'commit:snapshot-' + sequence, entries })
+   return database.installSnapshot(
+      { _id: bindingId, databaseId, lastSequence: sequence },
+      versions,
+      { _id: remotePrefix + 'snapshot-' + sequence, documents: versions.map(version => version._id) },
+   )
 }
 
 function verifyDatabaseId(databaseId, expectedId) {
@@ -151,31 +236,17 @@ function verifyDatabaseId(databaseId, expectedId) {
    if (expectedId !== undefined && databaseId !== expectedId) throw new DatabaseChangedError()
 }
 
-async function bindDatabase(database, databaseId, accepted) {
+async function bindDatabase(database, databaseId) {
    const binding = await getIfPresent(database, bindingId)
    if (binding) {
       if (binding.databaseId !== databaseId) throw new DatabaseChangedError()
       return
    }
 
-   // Older clients have imported commits but no database identity.
    const { rows } = await database.allDocs({
-      startkey: remotePrefix, endkey: remotePrefix + '\ufff0', include_docs: true,
+      startkey: remotePrefix, endkey: remotePrefix + '\ufff0', limit: 1,
    })
-   for (const { doc: marker } of rows) {
-      const commit = accepted.get('commit:' + marker._id.slice(remotePrefix.length))
-      if (!commit) throw new DatabaseChangedError()
-      const versions = remoteVersions(commit)
-      const keys = versions.map(version => version._id)
-      if (JSON.stringify(marker.documents) !== JSON.stringify(keys)) throw new DatabaseChangedError()
-      const { rows: stored } = await database.allDocs({ keys, include_docs: true })
-      const expected = new Map(versions.map(version => [version._id, version]))
-      for (const { doc } of stored) {
-         if (!doc || doc._deleted) continue
-         const { _rev, ...version } = doc
-         if (canonicalJson(version) !== canonicalJson(expected.get(doc._id))) throw new DatabaseChangedError()
-      }
-   }
+   if (rows.length && !(await getIfPresent(database, bindingId))) throw new DatabaseChangedError()
    if (!await putIfNew(database, { _id: bindingId, databaseId })) {
       const current = await database.get(bindingId)
       if (current.databaseId !== databaseId) throw new DatabaseChangedError()
@@ -196,6 +267,9 @@ async function getIfPresent(database, id) {
    }
 }
 
+// Each entry already contains the full row. No separate row fetch is needed.
+// Keep the business row ID in entityId and use _id for this specific version.
+// readSnapshot in transaction.js reverses this mapping for local queries.
 function remoteVersions({ commitId, entries }) {
    const transactionId = 'remote-' + commitId.slice('commit:'.length)
    return entries.map(({ name, row }) => {
@@ -212,6 +286,8 @@ async function importCommit(database, commit) {
    const versions = remoteVersions(commit)
    const documents = versions.map(version => version._id)
    const expectedDocuments = JSON.stringify(documents)
+   // A marker can outlive a missing version. On replay, check the referenced
+   // documents and repair missing versions or mismatched metadata.
    let toWrite = versions
    if (marker) {
       const { rows } = await database.allDocs({ keys: documents, include_docs: true })
@@ -222,6 +298,8 @@ async function importCommit(database, commit) {
 
    const context = { commitId, localCommitId: markerId, rowCount: entries.length }
    log(marker ? 'import_repair_started' : 'import_started', { ...context, writeCount: toWrite.length })
+   // Write the row values first, then publish the marker listing their IDs.
+   // readSnapshot exposes the commit only when all referenced versions are present.
    for (const version of toWrite) await importVersion(database, version)
    log('import_versions_ready', context)
    const stored = await storeImportMarker(database, markerId, documents, marker)

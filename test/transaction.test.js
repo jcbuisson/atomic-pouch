@@ -178,6 +178,4 @@ test('hides versions whose row metadata disagrees with their document ID', async
    assert.equal((await snapshot({ _id: id, entityId: 'different' })).rows.size, 0)
    assert.equal((await snapshot({ _id: id, tableName: 'different', entityId: 'original' })).rows.size, 0)
    assert.ok((await snapshot({ _id: id, entityId: 'original' })).rows.has(rowKey('items', 'original')))
-   const legacy = { _id: 'version:00000000-0000-4000-8000-000000000001:0', entityId: 'legacy' }
-   assert.ok((await snapshot(legacy)).rows.has(rowKey('items', 'legacy')))
 })

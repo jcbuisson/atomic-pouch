@@ -1,6 +1,5 @@
 const commitPrefix = 'commit:'
 const sequencePattern = /^commit:tx-(\d{16})$/
-const legacyVersionPattern = /^version:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}:\d+$/i
 const reservedFields = new Set(['tableName', 'entityId', 'transactionId'])
 
 export function createTransaction(database, schema) {
@@ -19,13 +18,20 @@ export function createTransaction(database, schema) {
    async function execute(callback, log) {
       const initial = await readSnapshot(database)
       log('snapshot_loaded', { rowCount: initial.rows.size })
+
       const { pending, value } = await runTransaction(initial.rows, schema, callback)
       log('callback_completed', { rowCount: pending.size })
+
       if (!pending.size) {
          log('completed_read_only')
          return { commitId: null, value }
       }
 
+      const commitId = await commit(pending, log)
+      return { commitId, value }
+   }
+
+   async function commit(pending, log) {
       // Each writer competes for the same next commit ID using a create-only put.
       // A losing writer validates against the winner before trying the next ID.
       let snapshot = await readSnapshot(database)
@@ -39,20 +45,14 @@ export function createTransaction(database, schema) {
          const commitId = commitPrefix + transactionId
          const attemptId = globalThis.crypto.randomUUID()
          log('validated', { commitId, attemptId, rowCount: pending.size })
-         const documents = []
-         for (const { name, row } of pending.values()) {
-            const { _id: entityId, ...fields } = row
-            const _id = versionId(name, entityId, attemptId)
-            await database.put({ ...fields, _id, tableName: name, entityId, transactionId })
-            documents.push(_id)
-         }
+         const documents = await stageVersions(pending, transactionId, attemptId)
          const proposalId = documents[0]
          log('versions_staged', { commitId, attemptId, proposalId, rowCount: documents.length })
 
          try {
             await database.put({ _id: commitId, documents })
             log('committed', { commitId, attemptId, proposalId })
-            return { commitId, value }
+            return commitId
          } catch (error) {
             if (error.status !== 409) throw error
             log('commit_conflict', { commitId, attemptId, proposalId })
@@ -60,6 +60,19 @@ export function createTransaction(database, schema) {
             if (snapshot.sequence < sequence) throw error
          }
       }
+   }
+
+   async function stageVersions(pending, transactionId, attemptId) {
+      const documents = []
+
+      for (const { name, row } of pending.values()) {
+         const { _id: entityId, ...fields } = row
+         const _id = versionId(name, entityId, attemptId)
+         await database.put({ ...fields, _id, tableName: name, entityId, transactionId })
+         documents.push(_id)
+      }
+
+      return documents
    }
 }
 
@@ -183,7 +196,6 @@ export async function readSnapshot(database) {
 
 function matchesVersionId({ _id, tableName, entityId }) {
    if (typeof tableName !== 'string' || typeof entityId !== 'string' || !entityId) return false
-   if (legacyVersionPattern.test(_id)) return true
    const separator = _id.lastIndexOf(':')
    return separator < _id.length - 1 && _id.slice(0, separator + 1) === versionId(tableName, entityId, '')
 }
@@ -222,18 +234,20 @@ function normalizeRow(name, table, input) {
          if (definition.required) throw new ConstraintError(`Missing required field: ${name}.${field}`)
          continue
       }
-      const { type } = definition
-      const valueType = Array.isArray(value) ? 'array' : typeof value
-      const validType = type === 'date'
-         ? typeof value === 'string' && Number.isFinite(Date.parse(value))
-         : type === 'integer'
-            ? Number.isSafeInteger(value)
-            : !type || valueType === type
-      if (!validType || !matchesEnum(definition.enum, value)) {
+      if (!matchesType(definition.type, value) || !matchesEnum(definition.enum, value)) {
          throw new TypeError(`Invalid value for ${name}.${field}`)
       }
    }
    return row
+}
+
+function matchesType(type, value) {
+   if (!type) return true
+   if (type === 'date') return typeof value === 'string' && Number.isFinite(Date.parse(value))
+   if (type === 'integer') return Number.isSafeInteger(value)
+
+   const valueType = Array.isArray(value) ? 'array' : typeof value
+   return valueType === type
 }
 
 function matchesEnum(choices, value) {
@@ -251,32 +265,42 @@ export function validateInsertions(schema, committed, pending) {
    const checkedTables = new Set()
    for (const { name, row } of pending.values()) {
       const table = schema[name]
-      for (const [field, definition] of Object.entries(table.fields ?? {})) {
-         const target = definition.linkTo?.table
-         if (target != null && Object.hasOwn(row, field) && row[field] != null &&
-             !finalRows.has(rowKey(target, row[field]))) {
-            throw new ConstraintError(`Missing referenced row for ${name}.${field}: ${row[field]}`)
-         }
-      }
+      validateForeignKeys(name, table, row, finalRows)
+
       if (checkedTables.has(name)) continue
       checkedTables.add(name)
-      const constraints = [
-         ...(table.unique ?? []),
-         ...Object.entries(table.fields ?? {}).filter(([, field]) => field.unique).map(([field]) => [field]),
-      ]
-      for (const fields of constraints) {
-         const seen = new Set()
-         for (const [id, entry] of finalRows) {
-            if (entry.name !== name) continue
-            const values = fields.map(field => Object.hasOwn(entry.row, field) ? entry.row[field] : undefined)
-            if (values.some(value => value == null)) continue
-            const key = canonicalJson(values)
-            // Existing duplicates must not block inserts with unrelated values.
-            if (seen.has(key) && pending.has(id)) {
-               throw new ConstraintError(`Unique constraint failed: ${name}(${fields.join(', ')})`)
-            }
-            seen.add(key)
+      validateUniqueness(name, table, finalRows, pending)
+   }
+}
+
+function validateForeignKeys(name, table, row, finalRows) {
+   for (const [field, definition] of Object.entries(table.fields ?? {})) {
+      const target = definition.linkTo?.table
+      if (target == null || !Object.hasOwn(row, field) || row[field] == null) continue
+
+      if (!finalRows.has(rowKey(target, row[field]))) {
+         throw new ConstraintError(`Missing referenced row for ${name}.${field}: ${row[field]}`)
+      }
+   }
+}
+
+function validateUniqueness(name, table, finalRows, pending) {
+   const constraints = [
+      ...(table.unique ?? []),
+      ...Object.entries(table.fields ?? {}).filter(([, field]) => field.unique).map(([field]) => [field]),
+   ]
+   for (const fields of constraints) {
+      const seen = new Set()
+      for (const [id, entry] of finalRows) {
+         if (entry.name !== name) continue
+         const values = fields.map(field => Object.hasOwn(entry.row, field) ? entry.row[field] : undefined)
+         if (values.some(value => value == null)) continue
+         const key = canonicalJson(values)
+         // Existing duplicates must not block inserts with unrelated values.
+         if (seen.has(key) && pending.has(id)) {
+            throw new ConstraintError(`Unique constraint failed: ${name}(${fields.join(', ')})`)
          }
+         seen.add(key)
       }
    }
 }

@@ -13,7 +13,7 @@ const postgres = await openServer({ url, schema, schemaVersion })
 
 const app = express()
 app.disable('x-powered-by')
-app.use('/api/commits', (request, response, next) => {
+app.use(['/api/commits', '/api/snapshot'], (request, response, next) => {
    response.set('X-Atomic-Pouch-Database', postgres.databaseId)
    const expected = request.get('X-Atomic-Pouch-Database')
    if (expected && expected !== postgres.databaseId) {
@@ -32,8 +32,22 @@ app.get('/api/status', async (_request, response) => {
    }
 })
 
-app.get('/api/commits', async (_request, response) => {
-   response.json(await postgres.commits())
+app.get('/api/snapshot', async (_request, response) => {
+   response.json(await postgres.snapshot())
+})
+
+function isValidSequence(value) {
+   return typeof value === 'string'
+      && /^(0|[1-9]\d{0,18})$/.test(value)
+      && BigInt(value) <= 9223372036854775807n
+}
+
+app.get('/api/commits', async (request, response) => {
+   const { since = '0' } = request.query
+   if (!isValidSequence(since)) {
+      return response.status(400).json({ error: 'Invalid sequence' })
+   }
+   response.json(await postgres.commits(since))
 })
 
 const subscribers = new Set()
@@ -90,7 +104,6 @@ app.post('/api/commits', async (request, response) => {
 
 function isProposalId(id, { name, row }) {
    if (typeof id !== 'string') return false
-   if (/^version:[\da-f-]{36}:0$/i.test(id)) return true
    const attemptId = /:([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(id)?.[1]
    return Boolean(attemptId && typeof name === 'string' && typeof row?._id === 'string' &&
       id === versionId(name, row._id, attemptId))

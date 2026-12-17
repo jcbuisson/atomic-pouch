@@ -248,7 +248,7 @@ test('refuses to upload or mix rows after the backend database changes', async t
    assert.equal(await get(transaction, 'new'), null)
 })
 
-test('rejects a conflicting legacy commit before binding the local database', async t => {
+test('rejects an unbound remote commit before binding the local database', async t => {
    const database = storage()
    const id = versionId('items', 'old', 'remote-pg-1')
    await database.put({ _id: 'commit:remote-pg-1', documents: [id] })
@@ -256,8 +256,9 @@ test('rejects a conflicting legacy commit before binding the local database', as
    assert.match(result.status, /PostgreSQL database has changed/)
 })
 
-test('binds matching legacy history and restores missing row versions', async t => {
+test('restores missing row versions in a bound database', async t => {
    const database = storage()
+   await sync(t, database, async () => response([]))
    const id = versionId('items', 'missing', 'remote-pg-1')
    const markerId = 'commit:remote-pg-1'
    await database.put({ _id: markerId, documents: [id] })

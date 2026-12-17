@@ -73,6 +73,21 @@ export async function openDexieStorage(name) {
          }
       },
 
+      async installSnapshot(binding, versions, marker) {
+         assertOpen()
+         return track(database.transaction('rw', documents, async () => {
+            // A second tab or an offline write may have won the race during download.
+            if (await documents.get(binding._id) || await documents.where('id').startsWith('commit:').first()) {
+               return false
+            }
+            const batch = versions.length ? [...versions, marker, binding] : [binding]
+            await documents.bulkAdd(batch.map(({ _id: id, ...body }) => ({
+               id, body, revision: globalThis.crypto.randomUUID(),
+            })))
+            return true
+         }))
+      },
+
       async allDocs(options = {}) {
          assertOpen()
          if (!options || typeof options !== 'object' || Array.isArray(options)) {
